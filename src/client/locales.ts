@@ -2,6 +2,16 @@ import { zhToolTitles } from '../tool-titles.ts'
 
 /** `federatedHarness` namespace dictionaries. */
 export const zh = {
+  "teamMode.label": "启用智能体团队协作",
+  "teamMode.description": "通过共享任务板协调多个智能体的分工与进度，复杂任务表现更佳，token 开销也相应更高。",
+  "teamMode.failed": "无法确认智能体团队协作设置已保存，请重试：{message}",
+  "teamMode.unavailable": "团队服务暂不可用",
+  "teamMode.disableTitle": "确认停用智能体团队协作？",
+  "teamMode.disableDescription": "对话过程中停用智能体团队协作，将停止共享任务工具和团队协调指令。",
+  "teamMode.disableWarning": "停用后可能影响缓存复用、增加后续 token 用量与开销，并影响当前任务的协作效果。",
+  "teamMode.cancel": "取消",
+  "teamMode.confirm": "确认停用",
+  "teamMode.close": "关闭",
   'notes.title': '共享笔记',
   'card.handoff.promptChars': '{count} 字符提示词',
   'notes.sessionTab': '对话笔记',
@@ -371,6 +381,16 @@ export const zh = {
 export type FederatedHarnessKey = keyof typeof zh
 
 export const en = {
+  "teamMode.label": "Enable agent teamwork",
+  "teamMode.description": "Coordinate work and progress across agents with a shared task board for better results on complex tasks, with correspondingly higher token costs.",
+  "teamMode.failed": "Could not confirm the agent teamwork setting was saved. Try again: {message}",
+  "teamMode.unavailable": "The team service is unavailable",
+  "teamMode.disableTitle": "Disable agent teamwork?",
+  "teamMode.disableDescription": "Disabling agent teamwork during a conversation stops the use of shared task tools and team coordination instructions.",
+  "teamMode.disableWarning": "Disabling it may affect cache reuse, increase subsequent token usage and costs, and affect collaboration on the current task.",
+  "teamMode.cancel": "Cancel",
+  "teamMode.confirm": "Disable",
+  "teamMode.close": "Close",
   'notes.title': 'Shared Notes',
   'card.handoff.promptChars': '{count}-character prompt',
   'notes.sessionTab': 'Conversation',
