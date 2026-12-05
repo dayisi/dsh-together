@@ -1,3 +1,4 @@
+import { createTeamCapability } from '../src/client/team-mode-control.ts'
 import type { NativeQuota } from '../src/native-quota.ts'
 // @vitest-environment jsdom
 import { CLI_INSTALL_ROUTE } from '../src/cli-install-contract.ts'
@@ -373,7 +374,7 @@ describe('Harness settings interactions', () => {
       directory: { store: { getSnapshot: () => modelState, subscribe: () => () => {} }, load: async () => modelState },
       command: vi.fn(async () => true), loadModels, modelEfforts: {}, t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const tabOrder = () => [...document.body.querySelectorAll('[role="dialog"] [role="tab"]')]
       .map(tab => tab.getAttribute('aria-label'))
@@ -429,7 +430,7 @@ describe('Harness settings interactions', () => {
       directory: { store: { getSnapshot: () => directory, subscribe: () => () => {} }, load: async () => directory },
       command: vi.fn(async () => true), loadModels, modelEfforts: {}, t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const expectPickerOrder = () => {
       const buttons = [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button[data-model-id^="codex-"]')]
@@ -789,7 +790,7 @@ describe('Harness settings interactions', () => {
       command: vi.fn(async () => true), loadModels, modelEfforts: {},
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     const trigger = find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`)
     const callsBeforeOpen = loadModels.mock.calls.length
     await click(trigger)
@@ -831,7 +832,7 @@ describe('Harness settings interactions', () => {
       command: vi.fn(async () => true), loadModels, modelEfforts: {},
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const rows = [...document.body.querySelectorAll<HTMLButtonElement>(`button[data-model-id="${duplicate.id}"]`)]
     expect(rows.map(row => row.lastElementChild?.textContent)).toEqual([duplicate.name + 'DeepSeek', duplicate.name + 'sub2api'])
@@ -853,7 +854,7 @@ describe('Harness settings interactions', () => {
       directory: { store: { getSnapshot: () => modelState, subscribe: () => () => {} }, load: async () => modelState },
       command, loadModels, modelEfforts: {}, t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const slider = document.body.querySelector<HTMLInputElement>('input[type="range"]')!
     const track = slider.parentElement!
@@ -897,7 +898,7 @@ describe('Harness settings interactions', () => {
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
     window.localStorage.removeItem('dsh-together.model-insight-metric')
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const menu = document.body.querySelector<HTMLElement>('[data-picker-layout]')!
     const menuBounds = vi.spyOn(menu, 'getBoundingClientRect').mockReturnValue(new DOMRect(184, 312, 310, 245))
@@ -1040,7 +1041,7 @@ describe('Harness settings interactions', () => {
         directory: { store: { getSnapshot: () => modelState, subscribe: () => () => {} }, load: async () => modelState },
         command: vi.fn(async () => true), loadModels, modelEfforts: {}, t: (key: string) => zh[key as keyof typeof zh] ?? key,
       } as HarnessSelectorProps
-      await act(async () => { root.render(createElement(HarnessSelector, props)) })
+      await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
       const trigger = find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`)
       vi.spyOn(trigger, 'getBoundingClientRect').mockImplementation(() => new DOMRect(triggerLeft, triggerTop, 96, 28))
       await click(trigger)
@@ -1092,7 +1093,7 @@ describe('Harness settings interactions', () => {
       command: vi.fn(async () => true), loadModels, loadQuota, modelEfforts: {},
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const refresh = document.body.querySelector(`[aria-label="${zh['menu.refresh']}"]`)
     expect(loadQuota).toHaveBeenLastCalledWith(harness)
@@ -1118,7 +1119,7 @@ describe('Harness settings interactions', () => {
     } as HarnessSelectorProps
     vi.useFakeTimers()
     try {
-      await act(async () => { root.render(createElement(HarnessSelector, props)) })
+      await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
       await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
       const tone = () => document.body.querySelector<HTMLElement>('[role=dialog] [data-quota-tone]')?.dataset.quotaTone
@@ -1151,7 +1152,7 @@ describe('Harness settings interactions', () => {
       command: vi.fn(async () => true), loadModels, loadQuota, modelEfforts: {},
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     expect(document.body.querySelector<HTMLButtonElement>('button[data-model-id="codex-native-model"]')?.disabled).toBe(false)
     expect(loadQuota).toHaveBeenLastCalledWith('codex')
@@ -1233,7 +1234,7 @@ describe('Harness settings interactions', () => {
       command: vi.fn(async () => true), loadModels: loader, modelEfforts: {},
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const button = document.body.querySelector<HTMLButtonElement>(`button[aria-label="${zh['menu.refresh']}"]`)!
     expect(button.getAttribute('aria-busy')).toBe('false')
@@ -1267,7 +1268,7 @@ describe('Harness settings interactions', () => {
       command: vi.fn(async () => true), loadModels: loader, modelEfforts: {},
       t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const row = (id: string) => document.body.querySelector<HTMLButtonElement>(`button[data-model-id="${id}"]`)
     const refreshButton = document.body.querySelector<HTMLButtonElement>(`button[aria-label="${zh['menu.refresh']}"]`)
@@ -1301,7 +1302,7 @@ describe('Harness settings interactions', () => {
       }] })),
       modelEfforts: {}, t: (key: string) => zh[key as keyof typeof zh] ?? key,
     } as HarnessSelectorProps
-    await act(async () => { root.render(createElement(HarnessSelector, props)) })
+    await act(async () => { root.render(createElement(HarnessSelector, selectorFixtureProps(props))) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
     const model = document.body.querySelector<HTMLButtonElement>('button[data-model-id="fixture-a"]')
     expect(model).not.toBeNull()
@@ -1621,3 +1622,12 @@ describe('Harness settings interactions', () => {
     expect(patches).toEqual([])
   })
 })
+
+/** Preserve the model-only fixture while the optional Team projection is unavailable. */
+function selectorFixtureProps(props: HarnessSelectorProps): HarnessSelectorProps {
+  return { ...props, teamCapability: createTeamCapability(),
+    useSession: ((select: (value: { subagent: null }) => unknown) => select({ subagent: null })) as never,
+    useSessions: ((select: (value: { byId: object }) => unknown) => select({ byId: {} })) as never,
+    useProjection: ((name: string) => name === 'federatedHarness' ? props.useProjection('federatedHarness') : undefined) as never,
+  }
+}

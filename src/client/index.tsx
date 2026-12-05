@@ -18,6 +18,8 @@ import type {} from '@deepseek-ai/dsh-permission-presets/client'
 import { HarnessBadge } from './HarnessBadge.tsx'
 import type { HarnessQuotaLoader } from './HarnessQuota.tsx'
 import { HarnessSelector } from './HarnessSelector.tsx'
+import { createTeamCapability } from './team-mode-control.ts'
+import type {} from '@deepseek-ai/dsh-agent-team/client'
 import { createNativeCatalogEvents } from './model-catalog-events.ts'
 import { isExternalHarness } from '../harness-ids.ts'
 import { HarnessSettingsPage } from './HarnessSettingsPage.tsx'
@@ -108,6 +110,13 @@ export function apply(ctx: ClientContext): void {
     })()
     return mounting
   }
+  // Optional Team Remote lifecycle is independent of the model slot registration.
+  const teamCapability = createTeamCapability()
+  ctx.inject(['remote', 'remote.agentTeams'], scope => {
+    scope.effect(() => teamCapability.mount((sessionId, enabled) =>
+      scope.remote.agentTeams.setEnabled(sessionId as SessionId, enabled)),
+    'federated-harness: optional team capability')
+  })
   const modelCache = new Map<string, FederatedModelsResult>()
   const modelRequests = new Map<string, Promise<FederatedModelsResult>>()
   const nativeCatalogEvents = createNativeCatalogEvents()
@@ -163,6 +172,7 @@ export function apply(ctx: ClientContext): void {
         const directory = scope.modelDirectories.directoryFor(sessionId)
         return {
           directory,
+          teamCapability,
           command: async (line: string) => {
             const result = await binding.session.command(line)
             if (!result.ok) throw new Error(result.error.message)
