@@ -33,6 +33,8 @@ import { resolveAppearance, resolveHarnessOrder, resolveModelOrder } from '../ap
 import { HarnessQuota, type HarnessQuotaLoader } from './HarnessQuota.tsx'
 import { modelInsightFitsBeside, useModelInsightPreview } from './ModelInsightCard.tsx'
 import css from './HarnessSelector.module.css'
+import { useTeamModeControl } from './TeamModeControl.tsx'
+import type { TeamCapability } from './team-mode-control.ts'
 
 /** Keys that move a range input's value. */
 const SLIDER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
@@ -50,6 +52,7 @@ function assertSelectionOk(result: RemoteResult<void>): void {
 }
 
 export interface HarnessSelectorInjected {
+  readonly teamCapability: TeamCapability
   readonly directory: {
     store: { getSnapshot(): ModelDirectoryState; subscribe(listener: () => void): () => void }
     load(): Promise<ModelDirectoryState>
@@ -236,8 +239,9 @@ function levelAvailable(settings: SelectionAvailability, harness: HarnessId, mod
  * @returns the trigger chip and, while open, the model card.
  */
 export function HarnessSelector(
-  { locked, sessionId, useProjection, directory, command, loadModels, loadQuota, peekModels, subscribeNativeCatalog, refreshDshModels, modelEfforts, t }: HarnessSelectorProps,
+  props: HarnessSelectorProps,
 ) {
+  const { locked, sessionId, useProjection, directory, command, loadModels, loadQuota, peekModels, subscribeNativeCatalog, refreshDshModels, modelEfforts, t } = props
   const projection = useProjection('federatedHarness') as FederatedHarnessProjection | undefined
   const [directoryState, setDirectoryState] = useState<ModelDirectoryState>(() => directory.store.getSnapshot())
   const [dshRefresh, setDshRefresh] = useState<{ base: ModelDirectoryState['groups']; groups: ModelDirectoryState['groups'] }>()
@@ -253,6 +257,10 @@ export function HarnessSelector(
   const [error, setError] = useState<string | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const team = useTeamModeControl({ ...props, locked: locked || busy,
+    trigger: () => triggerRef.current,
+    dismiss: () => { setOpen(false); triggerRef.current?.focus() },
+  })
 
   useEffect(() => directory.store.subscribe(() => setDirectoryState(directory.store.getSnapshot())), [directory])
   useEffect(() => subscribeNativeCatalog?.(({ harness, result }) => {
@@ -765,6 +773,7 @@ export function HarnessSelector(
               </div>
             </div>
           </div>
+          {team.row}
           {!preferencesReady ? null : (
             <div className={css.footer}>
               {activeQuota?.status === 'ready'
@@ -787,6 +796,7 @@ export function HarnessSelector(
         </div>,
         document.body,
       )}
+      {team.overlays}
       {insight.card}
     </div>
   )

@@ -165,6 +165,7 @@
     "@deepseek-ai/cordis-plugin-include": "link:../../vendor/include",
     "@deepseek-ai/cordis-plugin-loader": "link:../../vendor/loader",
     "@deepseek-ai/dsh-agent": "link:../../packages/core/agent",
+    "@deepseek-ai/dsh-agent-team": "link:../../packages/team/agent-team",
     "@deepseek-ai/dsh-api-gateway": "link:../../packages/api/gateway",
     "@deepseek-ai/dsh-api-remotes": "link:../../packages/api/remotes",
     "@deepseek-ai/dsh-api-session-controller": "link:../../packages/api/session-controller",

@@ -36,6 +36,9 @@ importers:
       '@deepseek-ai/dsh-agent':
         specifier: link:../../packages/core/agent
         version: link:../../packages/core/agent
+      '@deepseek-ai/dsh-agent-team':
+        specifier: link:../../packages/team/agent-team
+        version: link:../../packages/team/agent-team
       '@deepseek-ai/dsh-api-gateway':
         specifier: link:../../packages/api/gateway
         version: link:../../packages/api/gateway
