@@ -82,6 +82,21 @@ interface PickerModel extends HarnessModelInfo {
   readonly provider?: { readonly id: string; readonly name: string }
 }
 
+/**
+ * A pick the seat has just committed but the Session's projection may not
+ * report yet: the seat must read the pick the moment the user makes it, not
+ * one frame later once the Host has run the selection command.
+ */
+interface CommittedPick {
+  readonly harness: HarnessId
+  readonly model?: string
+  /** DSH catalog provider that owns the picked model, when the pick names one. */
+  readonly provider?: string
+  readonly effort?: string
+  /** Serialized projected route this pick replaces; the pick retires once that route moves. */
+  readonly base: string
+}
+
 function insightIdentity(model: PickerModel, harness: HarnessId) {
   // ZCode exposes a provider-qualified picker ID and the raw request ID as its label.
   return { id: model.id, resolvedModel: model.resolvedModel
@@ -255,6 +270,9 @@ export function HarnessSelector(
   const [quota, setQuota] = useState<{ harness: HarnessId; value: NativeQuota }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // The menu closes and the command runs between projection frames; without
+  // this the chip keeps reading the route the Session held before the pick.
+  const [committedPick, setCommittedPick] = useState<CommittedPick>()
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const team = useTeamModeControl({ ...props, locked: locked || busy,
@@ -312,6 +330,26 @@ export function HarnessSelector(
   const committedEffort = (selected.harness === 'dsh'
     ? directoryState.current?.reasoningEffort
     : selected.effort) ?? aliasEffort(committedModelInfo, committedModel) ?? committedModelInfo?.defaultReasoningEffort
+  // Route the Session presently projects — exactly what the chip reads. A pick
+  // replaces it only while this route is still the Host's answer; the frame
+  // that moves it (to the pick or to anything else) retires the pick, so the
+  // projection stays the single authority the moment it catches up.
+  const projectedRoute = JSON.stringify([
+    selected.harness,
+    (selected.harness === 'dsh' ? directoryState.current?.model : selected.model) ?? '',
+    (selected.harness === 'dsh' ? directoryState.current?.reasoningEffort : selected.effort) ?? '',
+  ])
+  const pick = committedPick !== undefined && committedPick.base === projectedRoute ? committedPick : undefined
+  const pickModels: readonly PickerModel[] = pick === undefined
+    ? []
+    : pick.harness === 'dsh'
+      ? dshModels
+      : catalogs[pick.harness]?.models ?? providers.find(provider => provider.id === pick.harness)?.models ?? []
+  const pickModelInfo = pick === undefined
+    ? undefined
+    : pickModels.find(model => pick.provider === undefined
+      ? matchesModel(model, pick.model)
+      : matchesPickerModel(model, pick.model, pick.provider))
   const catalogModels: readonly PickerModel[] = activeHarness === 'dsh' ? dshModels : catalog?.models ?? external?.models ?? []
   const configuredModel = activeHarness === 'dsh' ? undefined : availability.defaults?.[activeHarness]?.model ?? external?.defaultModel
   const offered = configuredModel !== undefined && !catalogModels.some(item => matchesModel(item, configuredModel))
@@ -339,20 +377,35 @@ export function HarnessSelector(
     for (const model of models) counts.set(model.name, (counts.get(model.name) ?? 0) + 1)
     return new Set([...counts].filter(([, count]) => count > 1).map(([name]) => name))
   }, [models])
-  const previewModel = activeHarness === 'dsh'
-    ? directoryState.current?.model
-    : selected.harness === activeHarness
-      ? selected.model ?? external?.defaultModel ?? visibleModels[0]?.id
-      : visibleModels.some(item => matchesModel(item, configuredModel)) ? configuredModel : visibleModels[0]?.id
-  const previewProvider = activeHarness === 'dsh' ? directoryState.current?.provider : undefined
+  // A pick still ahead of the projection is the row the menu shows as chosen:
+  // the highlight and the effort knob must follow the click, not the frame.
+  const heldPick = pick !== undefined && pick.harness === activeHarness ? pick : undefined
+  const previewModel = heldPick !== undefined
+    ? heldPick.model
+    : activeHarness === 'dsh'
+      ? directoryState.current?.model
+      : selected.harness === activeHarness
+        ? selected.model ?? external?.defaultModel ?? visibleModels[0]?.id
+        : visibleModels.some(item => matchesModel(item, configuredModel)) ? configuredModel : visibleModels[0]?.id
+  const previewProvider = heldPick !== undefined
+    ? heldPick.provider
+    : activeHarness === 'dsh' ? directoryState.current?.provider : undefined
   const previewModelInfo = models.find(model => matchesPickerModel(model, previewModel, previewProvider))
   // A selection omits the effort when the user never chose one; the knob then
   // shows the level the model itself would default to, which is what the Host
   // applies on the next request.
-  const previewEffort = (activeHarness === 'dsh'
-    ? directoryState.current?.reasoningEffort
-    : selected.harness === activeHarness ? selected.effort : undefined) ?? aliasEffort(previewModelInfo, previewModel) ?? previewModelInfo?.defaultReasoningEffort
-  const currentName = committedModelInfo?.name ?? committedModel
+  const previewEffort = heldPick !== undefined
+    ? heldPick.effort ?? aliasEffort(previewModelInfo, previewModel) ?? previewModelInfo?.defaultReasoningEffort
+    : (activeHarness === 'dsh'
+      ? directoryState.current?.reasoningEffort
+      : selected.harness === activeHarness ? selected.effort : undefined) ?? aliasEffort(previewModelInfo, previewModel) ?? previewModelInfo?.defaultReasoningEffort
+  const shownHarness = pick?.harness ?? selected.harness
+  const shownModel = pick === undefined ? committedModel : pick.model
+  const shownModelInfo = pick === undefined ? committedModelInfo : pickModelInfo
+  const shownEffort = pick === undefined
+    ? committedEffort
+    : pick.effort ?? aliasEffort(pickModelInfo, pick.model) ?? pickModelInfo?.defaultReasoningEffort
+  const shownName = shownModelInfo?.name ?? shownModel
 
   const loadCatalog = async (harness: HarnessId, refresh: boolean): Promise<void> => {
     if (harness === 'dsh') {
@@ -556,6 +609,29 @@ export function HarnessSelector(
     setPreviewHarness(harness)
   }
 
+  /**
+   * Show a pick immediately and keep it until the projected route moves away
+   * from the one it replaced. The selection command runs between frames, and
+   * the menu is already closed when the user looks back at the chip.
+   */
+  const holdPick = (
+    harness: HarnessId, model: string | undefined, provider: string | undefined,
+    effort: string | undefined, base: string,
+  ): void => {
+    setCommittedPick({
+      harness,
+      ...(model === undefined ? {} : { model }),
+      ...(provider === undefined ? {} : { provider }),
+      ...(effort === undefined ? {} : { effort }),
+      base,
+    })
+  }
+
+  /** Drop a pick whose command failed: the Session kept the route it held. */
+  const releasePick = (base: string): void => {
+    setCommittedPick(current => current?.base === base ? undefined : current)
+  }
+
   const chooseModel = (model: PickerModel): void => {
     insight.clear()
     // The row the user clicks is the row they see: the active row's displayed
@@ -573,8 +649,10 @@ export function HarnessSelector(
     const effort = preferred === undefined
       ? hasHiddenLevel ? allowed?.[0]?.id : undefined
       : levelAvailable(availability, activeHarness, model, preferred) ? preferred : allowed?.[0]?.id
+    const base = projectedRoute
     if (activeHarness === 'dsh') {
       const provider = model.provider?.id
+      holdPick('dsh', model.id, provider, effort, base)
       void (async () => {
         setBusy(true)
         setError(null)
@@ -588,6 +666,7 @@ export function HarnessSelector(
           }
           if (!await command('/harness dsh')) throw new Error(t('error.select'))
         } catch (reason: unknown) {
+          releasePick(base)
           setError(errorText(reason))
         } finally {
           setBusy(false)
@@ -598,16 +677,19 @@ export function HarnessSelector(
     void (async () => {
       const fixedEffort = activeHarness === 'cursor' && !model.reasoningEfforts?.length
       const suffix = effort === undefined || fixedEffort ? (isAcpHarness(activeHarness) ? ' @native' : '') : ` ${effort}`
+      holdPick(activeHarness, model.id, undefined, fixedEffort ? undefined : effort, base)
       // An unpreviewed mode stays unnamed: the server keeps the session's mode,
       // and the remembered default stops tracking a mode the user never chose.
-      await run(`/harness ${activeHarness} ${model.id}${suffix}`)
+      if (!await run(`/harness ${activeHarness} ${model.id}${suffix}`)) releasePick(base)
     })()
   }
 
   const chooseEffort = (model: PickerModel, effort: string): void => {
     insight.clear()
+    const base = projectedRoute
     if (activeHarness === 'dsh') {
       const provider = model.provider?.id
+      holdPick('dsh', model.id, provider, effort, base)
       void (async () => {
         setBusy(true)
         setError(null)
@@ -617,6 +699,7 @@ export function HarnessSelector(
           }
           await command('/harness dsh')
         } catch (reason: unknown) {
+          releasePick(base)
           setError(errorText(reason))
         } finally {
           setBusy(false)
@@ -624,7 +707,8 @@ export function HarnessSelector(
       })()
       return
     }
-    void run(`/harness ${activeHarness} ${model.id} ${effort}`)
+    holdPick(activeHarness, model.id, undefined, effort, base)
+    void run(`/harness ${activeHarness} ${model.id} ${effort}`).then(ok => { if (!ok) releasePick(base) })
   }
 
   const status = activeHarness === 'dsh' ? (dshRefreshing ? 'loading' : directoryState.status) : catalog?.status
@@ -659,14 +743,14 @@ export function HarnessSelector(
         }}
       >
         <HarnessModelMark
-          harness={selected.harness}
-          model={committedModel}
-          modelName={committedModelInfo?.name}
+          harness={shownHarness}
+          model={shownModel}
+          modelName={shownModelInfo?.name}
         />
-        <span className={css.triggerLabel}>{currentName ?? t('model.none')}</span>
-        {committedEffort === undefined
+        <span className={css.triggerLabel}>{shownName ?? t('model.none')}</span>
+        {shownEffort === undefined
           ? null
-          : <span className={css.triggerEffort}>{effortLabel(committedEffort, t)}</span>}
+          : <span className={css.triggerEffort}>{effortLabel(shownEffort, t)}</span>}
         <span className={css.chevron} aria-hidden>⌄</span>
       </button>
       {open && createPortal(
