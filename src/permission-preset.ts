@@ -44,5 +44,9 @@ export function apply(ctx: Context): void {
       },
     }
   }, { global: true, prepend: true })
-  ctx.provide('togetherPermissionPresetDefaults', true)
+  // This service only signals the shared `permission` row that this bundle's preset
+  // table is ready. `dsh-full-authority` publishes the same name as a fallback when
+  // this bundle is absent; whoever gets there first owns it, and the value is
+  // identical, so re-registering it would only abort this row.
+  if (ctx.get('togetherPermissionPresetDefaults') === undefined) ctx.provide('togetherPermissionPresetDefaults', true)
 }

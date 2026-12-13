@@ -9,6 +9,8 @@ import type { ApprovalPolicy, SandboxMode } from './permissions.ts'
 interface MemberPermissionPresets {
   resolve(name: string): { sandbox: SandboxMode; approval: ApprovalPolicy }
   set(session: Agent['session'], name: string): void
+  /** Available preset ids; DSH 0.3 also lists the live `auto` integration here. */
+  readonly names?: readonly string[]
 }
 
 /** Pin a new member's user-selected mode after the official delegation seed.
@@ -20,11 +22,23 @@ export function applyMemberPermission(agent: Agent, mode: TeamPermissionMode | u
   if (mode === 'auto-approve') {
     const lookup = agent.ctx as { get(name: string): unknown }
     const presets = lookup.get('permissionPresets') as MemberPermissionPresets | undefined
-    const spec = presets?.resolve(mode)
-    if (presets === undefined || spec?.sandbox !== 'workspace-write' || spec.approval !== 'ask') {
-      throw new Error('Member automatic approval requires a workspace-write automatic approval preset.')
+    // `resolve()` throws for an id the table does not hold, so look the id up in
+    // `names` first: this bundle contributes `auto-approve` through a config hook
+    // on the `permission` row, and a profile that resolved that row's config
+    // before this row activated cannot see it.
+    if (presets !== undefined && presets.names?.includes(mode) === true) {
+      const spec = presets.resolve(mode)
+      if (spec?.sandbox === 'workspace-write' && spec.approval === 'ask') {
+        presets.set(agent.session, mode)
+        return
+      }
     }
-    presets.set(agent.session, mode)
+    // Pin the same execution bundle the preset names: workspace-write keeps the
+    // file sandbox, and `ask` keeps the approval waterfall reachable, which is
+    // the seam where this bundle approves a member's calls. Never widen this to
+    // `auto` (danger-full-access) just because the id is missing.
+    agent.session.append('sandbox/mode', { mode: 'workspace-write', source: 'delegation' })
+    agent.session.append('approval/policy', { policy: 'ask', source: 'delegation' })
     return
   }
   agent.session.append('sandbox/mode', { mode, source: 'delegation' })
@@ -36,13 +50,6 @@ export function selectMemberModel(agent: Agent, selection: { provider: string; m
   const child = agent as Agent & { readonly model?: { select(value: typeof selection): void } }
   if (typeof child.model?.select !== 'function') throw new Error('Configured members require the official Agent model selection API (DSH 0.2.2 or newer).')
   child.model.select(selection)
-}
-
-interface MemberPreparation {
-  readonly sessionId: SessionId
-  readonly cwd: string
-  readonly parent: Agent
-  readonly signal: AbortSignal
 }
 
 /** The released activation API differs from the reference checkout's one-shot API. */
@@ -66,7 +73,8 @@ export interface MemberSubagents {
     name: string
     capabilities: { agentOptions: boolean; agentPreset: boolean; cwd: boolean; outputSchema: boolean; depthLimit: boolean }
     inheritsParentContext: boolean
-    prepareContinuable(request: MemberPreparation): Promise<Record<string, never>>
+    /** DSH 0.3+ creates this provider's child itself; the removed `prepareContinuable()` hook has no replacement. */
+    continuable: true
   }): () => void
   startActivation(spec: MemberActivation & ({ request: MemberActivationRequest } | (MemberActivationRequest & { name: string }))):
     Promise<{ childId: SessionId; name?: string }>

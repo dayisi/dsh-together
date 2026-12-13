@@ -39,7 +39,6 @@ function toolParameters(schema: z.ZodType): Record<string, unknown> {
 /** Plugin-owned routing for official managed children; no independent child lifecycle. */
 export class ConfiguredMembers {
   private readonly pending = new Map<Agent, { root: Agent; snapshot: TeamMemberSnapshot }>()
-  private readonly prepared = new Map<SessionId, TeamMemberSnapshot>()
   private readonly snapshots = new WeakMap<Agent, TeamMemberSnapshot>()
   private readonly locks = new Map<Agent, Promise<void>>()
 
@@ -61,17 +60,16 @@ export class ConfiguredMembers {
 
   private installInto(disposers: (() => void)[]): void {
     const { subagents } = officialMemberServices(this.ctx)
+    // DSH 0.3 removed `SubagentProvider.prepareContinuable()`: a `continuable: true` provider's
+    // child is created by the subagent manager (`manager.startLocal`), so there is no per-request
+    // hook left to reject or prepare it. The launch snapshot is bound to the new child in
+    // `initialize()` from the in-flight spawn, and stays recoverable from the child's own
+    // initial task message when that spawn has already settled.
     disposers.push(subagents.registerProvider({
       name: TEAM_PROVIDER,
       inheritsParentContext: false,
       capabilities: { agentOptions: false, agentPreset: false, cwd: false, outputSchema: false, depthLimit: true },
-      prepareContinuable: async request => {
-        request.signal.throwIfAborted()
-        const snapshot = this.pending.get(request.parent)?.snapshot
-        if (snapshot === undefined) throw new Error('Use spawn_team_member with a configured member id to start this backend.')
-        this.prepared.set(request.sessionId, snapshot)
-        return {}
-      },
+      continuable: true,
     }))
     disposers.push(this.ctx.on('agent/created', async ({ agent }) => { await this.initialize(agent) }))
     const isolated = new TaskOnlyRequests(this.ctx, agent => this.snapshot(agent))
@@ -266,9 +264,7 @@ export class ConfiguredMembers {
         : { ...activation, request })
       return { id: result.childId, name: result.name ?? name, target: result.childId, member: member.id, harness: member.harness, model: member.model, delivery: 'official', ...isolation }
     } finally {
-      const pending = this.pending.get(agent)?.snapshot
       this.pending.delete(agent)
-      for (const [id, snapshot] of this.prepared) if (snapshot === pending) this.prepared.delete(id)
       unlock()
       if (this.locks.get(agent) === held) this.locks.delete(agent)
     }
@@ -282,13 +278,15 @@ export class ConfiguredMembers {
       && (agent.session.header.delegationDepth ?? 0) > (parent.session.header.delegationDepth ?? 0)
       && !ownEvents.some(event => event.type === 'turn/start')
     if (newlyDelegated && this.snapshot(parent) !== undefined && !this.canDelegate(parent)) throw new Error('Further delegation is disabled for this parent member.')
-    const prepared = this.prepared.get(agent.id)
+    // A child created by an in-flight `spawn_team_member` inherits that launch's snapshot; a child
+    // whose spawn already settled recovers it from its own logged task message, and a resumed one
+    // replays its persisted permission events instead of re-applying them.
+    const prepared = parent === undefined ? undefined : this.pending.get(parent)?.snapshot
     const snapshot = prepared ?? loggedMemberSnapshot(agent.session)
     if (snapshot === undefined) {
       if (isFederatedMember(agent.session)) throw new Error('Configured child has no recoverable launch snapshot.')
       return
     }
-    this.prepared.delete(agent.id)
     this.snapshots.set(agent, snapshot)
     const member = snapshot.member
     if (snapshot.contextMode === 'task-only') {
