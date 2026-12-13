@@ -13,7 +13,7 @@ import type { ExternalHarnessId } from './contracts.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SharedToolResult } from './shared-tool-results.ts'
 import type { ServiceLookup } from './permissions.ts'
-import { nativeToolSelection, type NativeToolSelection, type ToolAdmission } from './shared-tool-turn.ts'
+import { nativeToolSelection, type NativeToolSelection, type ToolAdmission, type ToolDeclaration } from './shared-tool-turn.ts'
 
 /** One shareable DSH tool as discovered from the registry. */
 export interface DshToolCatalogEntry {
@@ -42,9 +42,18 @@ interface SettledToolResult {
   }
 }
 
-interface ToolSchemasView {
-  resolve?(context: { agent: unknown; modelSelection: NativeToolSelection; signal: AbortSignal }): Promise<ToolAdmission>
-  schemas(scope?: unknown, toolSet?: ToolAdmission): { name: string; description?: string; parameters?: unknown }[]
+interface ToolRegistryView {
+  /**
+   * The root entries a scope selects — the same list a native model step declares.
+   * DSH 0.3 removed `resolve()`/`schemas()`; `getAll(agent)` replaces both.
+   */
+  getAll?(scope?: unknown): readonly ToolDeclaration[]
+  /** DSH 0.2 only: the live admission handle 0.3 removed. */
+  resolve?(context: {
+    agent: unknown
+    modelSelection: NativeToolSelection
+    signal: AbortSignal
+  }): Promise<{ view?(): ReadonlyMap<string, unknown>, dispose?(): void }>
   /**
    * Execute a BATCH of calls. The service owns complete batch settlement: one
    * call is still a one-element batch, and the outcome arrives as
@@ -53,7 +62,6 @@ interface ToolSchemasView {
   execute(input: {
     calls: readonly ToolCallBlock[]
     agent?: unknown
-    toolSet?: ToolAdmission
     signal: AbortSignal
   }): Promise<{ results: readonly SettledToolResult[] }>
 }
@@ -62,36 +70,50 @@ interface ToolSchemasView {
  * Enumerate every registered DSH tool with its schema. Order follows the
  * registry; an unavailable tool service yields an empty catalog.
  */
-export function dshToolCatalog(lookup: ServiceLookup, agent?: unknown, toolSet?: ToolAdmission): DshToolCatalogEntry[] {
-  const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolSchemasView | undefined
-  if (toolSet !== undefined) {
-    if (tools === undefined || typeof tools.schemas !== 'function') throw new Error('the DSH tool catalog is unavailable')
-    return tools.schemas(agent, toolSet).map(schema => ({ name: schema.name, description: schema.description ?? '',
-      parameters: schema.parameters ?? { type: 'object', properties: {} } }))
-  }
-  if (tools === undefined || typeof tools.schemas !== 'function') return []
+export function dshToolCatalog(lookup: ServiceLookup, agent?: unknown, admission?: ToolAdmission): DshToolCatalogEntry[] {
+  const entry = (declaration: ToolDeclaration): DshToolCatalogEntry => ({
+    name: declaration.name,
+    description: declaration.description ?? '',
+    parameters: declaration.parameters ?? { type: 'object', properties: {} },
+  })
+  // The turn's own admission is authoritative: it is exactly what the harness was
+  // told it may call, so execution and the manifest cannot disagree.
+  if (admission !== undefined) return admission.declarations.map(entry)
+  const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolRegistryView | undefined
+  if (tools === undefined || typeof tools.getAll !== 'function') return []
   try {
-    return tools.schemas(agent).map(schema => ({
-      name: schema.name,
-      description: schema.description ?? '',
-      parameters: schema.parameters ?? { type: 'object', properties: {} },
-    }))
+    return tools.getAll(agent).map(entry)
   } catch {
     return []
   }
 }
 
 export async function resolveDshToolAdmission(lookup: ServiceLookup, agent: unknown, selection: Partial<NativeToolSelection> | undefined, signal: AbortSignal): Promise<ToolAdmission | undefined> {
-  const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolSchemasView | undefined
+  const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolRegistryView | undefined
   signal.throwIfAborted()
   // Tools is optional: absence means this turn cannot publish/dispatch registry tools.
   // An installed but incompatible service is a broken admission, never an absence fallback.
   if (tools === undefined) return undefined
-  if (typeof tools.resolve !== 'function') throw new Error('this host does not provide native tools.resolve admission')
+  if (typeof tools.getAll === 'function') {
+    // A turn may only be admitted with the route it captured: the external harness
+    // is launched with it, so a missing selection means the turn would advertise a
+    // catalog for a model it never ran. 0.3 no longer filters tools by that selection.
+    nativeToolSelection(selection)
+    const declarations = tools.getAll(agent)
+    if (signal.aborted) signal.throwIfAborted()
+    return { declarations }
+  }
+  // DSH 0.2 hosts still hand out a live admission handle; keep that path so the
+  // declared peer range stays honest.
+  if (typeof tools.resolve !== 'function') throw new Error('this host does not provide native tools admission')
   const admitted = await tools.resolve({ agent, modelSelection: nativeToolSelection(selection), signal })
-  if (typeof admitted?.view !== 'function' || typeof admitted?.dispose !== 'function') throw new Error('invalid native tool admission result')
-  if (signal.aborted) { admitted.dispose(); signal.throwIfAborted() }
-  return admitted
+  if (typeof admitted?.view !== 'function') throw new Error('invalid native tool admission result')
+  if (signal.aborted) { admitted.dispose?.(); signal.throwIfAborted() }
+  const declarations = [...(admitted.view()?.values() ?? [])].flatMap(value => {
+    const candidate = value as ToolDeclaration | undefined
+    return typeof candidate?.name === 'string' ? [candidate] : []
+  })
+  return { declarations, ...(typeof admitted.dispose !== 'function' ? {} : { dispose: () => admitted.dispose?.() }) }
 }
 
 /**
@@ -108,12 +130,11 @@ export async function executeDshTool(
     readonly name: string
     readonly arguments: unknown
     readonly agent?: unknown
-    readonly toolSet?: ToolAdmission
     readonly signal: AbortSignal
     readonly callId: string
   },
 ): Promise<SharedToolResult> {
-  const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolSchemasView | undefined
+  const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolRegistryView | undefined
   if (tools === undefined || typeof tools.execute !== 'function') {
     return { ok: false, text: 'the DSH tool service is unavailable' }
   }
@@ -123,7 +144,6 @@ export async function executeDshTool(
   const settled = await tools.execute({
     calls: [{ id: options.callId, name: options.name, arguments: options.arguments }],
     ...(options.agent === undefined ? {} : { agent: options.agent }),
-    ...(options.toolSet === undefined ? {} : { toolSet: options.toolSet }),
     signal: options.signal,
   })
   const result = settled.results.find(entry => entry.callId === options.callId)?.result

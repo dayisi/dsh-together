@@ -2119,13 +2119,22 @@ export class FederatedHarnessRuntime extends Service {
       if (request.tool !== 'present' && request.tool !== SESSION_QUERY_TOOL && !memberTools.includes(request.tool) && settings.sharedTools?.[request.tool] !== true && !planExitBridge) {
         throw new Error(`tool "${request.tool}" is not shared to this harness`)
       }
+      // The manifest is this turn's contract: DSH 0.3's `execute()` no longer takes
+      // a per-call tool set, so the admitted snapshot must be enforced here — a
+      // name the settings gate allows must still have been published this turn.
+      // `exit_plan_mode` rides the live plan state rather than the snapshot, so a
+      // bridged plan exit stays exempt.
+      if (!planExitBridge && !(turn.lease.admission?.declarations ?? []).some(declaration => declaration.name === request.tool)) {
+        throw new Error(`tool "${request.tool}" was not admitted for this external turn`)
+      }
       const controller = new AbortController()
       const outcome = await executeDshTool(this.ctx as unknown as ServiceLookup, {
         name: request.tool,
         arguments: request.arguments ?? {},
         agent: turn.agent,
-        // Static global-pointer calls retain the original no-toolSet semantics.
-        ...(request.source === 'session-bound' ? { toolSet: turn.lease.admission } : {}),
+        // DSH 0.3 removed the per-call tool set: the registry resolves the call
+        // from the Agent's selected root, exactly the scope the admission snapshot
+        // was read from, so a session-bound and a static call share one path.
         signal: turn.signal ?? controller.signal,
         callId: `dsh-shared-${request.id}`,
       })

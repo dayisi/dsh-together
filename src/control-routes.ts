@@ -56,21 +56,22 @@ function mcpServerOf(name: string): string | undefined {
 
 interface PresetToolScopes {
   list(): Promise<readonly { id: string; broken?: string }[]>
-  acquireScope(id: string): Promise<AsyncDisposable & { key: NonNullable<Parameters<Context['tools']['schemas']>[0]> }>
+  acquireScope(id: string): Promise<AsyncDisposable & { key: NonNullable<Parameters<Context['tools']['getAll']>[0]> }>
 }
 
 /** Settings candidates include tools registered by usable presets, even without a live Agent. */
 async function settingsToolCatalog(ctx: Context): Promise<{ name: string; description: string }[]> {
   const registry = ctx.get('tools')
   if (registry === undefined) throw new Error('DSH tool registry unavailable')
-  const entries = new Map(registry.schemas().map(({ name, description }) => [name, { name, description }]))
+  // DSH 0.3 removed `schemas()`; `getAll(scope?)` lists the same entries.
+  const entries = new Map(registry.getAll().map(({ name, description }) => [name, { name, description }]))
   const presets = ctx.get('agentPresets') as PresetToolScopes | undefined
   if (typeof presets?.acquireScope !== 'function') return [...entries.values()]
   for (const preset of await presets.list()) {
     if (preset.broken !== undefined) continue
     try {
       await using scope = await presets.acquireScope(preset.id)
-      for (const { name, description } of registry.schemas(scope.key)) {
+      for (const { name, description } of registry.getAll(scope.key)) {
         if (!entries.has(name)) entries.set(name, { name, description })
       }
     } catch (error) {

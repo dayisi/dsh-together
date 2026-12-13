@@ -2,9 +2,24 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, writeFileSync, renameSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+/** One tool the host offers this turn; the shape `@deepseek-ai/dsh-tools` registers. */
+export interface ToolDeclaration {
+  readonly name: string
+  readonly description?: string
+  readonly parameters?: unknown
+}
+/**
+ * The registry entries one external turn advertises to its harness.
+ *
+ * DSH 0.3 removed `ctx.tools.resolve()` and its live `ResolvedToolSet` handle, so
+ * an admission is now the declaration snapshot itself: `ctx.tools.getAll(agent)`
+ * reads the root the Agent selects, which is the same scope a native model step
+ * declares. There is no lifetime to dispose.
+ */
 export interface ToolAdmission {
-  view(scope?: unknown): ReadonlyMap<string, unknown>
-  dispose(): void
+  readonly declarations: readonly ToolDeclaration[]
+  /** DSH 0.2 hands out a live admission handle; 0.3 snapshots have nothing to release. */
+  dispose?(): void
 }
 export interface NativeToolSelection { provider: string; model: string; reasoningEffort?: string }
 export function nativeToolSelection(input: Partial<NativeToolSelection> | undefined): NativeToolSelection {
@@ -69,8 +84,10 @@ export class SharedToolLease {
     this.accepting = false
     return this.closing ??= (async () => {
       await Promise.allSettled([...this.pending])
-      try { this.admission?.dispose() }
-      finally { invalidateTurnManifest(this.directory, this.turnId) }
+      // A 0.3 admission is a declaration snapshot; a 0.2 one still owns a handle.
+      this.admission?.dispose?.()
+      this.admission = undefined
+      invalidateTurnManifest(this.directory, this.turnId)
     })()
   }
 }
