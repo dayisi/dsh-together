@@ -1,3 +1,4 @@
+import { AutomaticCompactionCapabilities, type AutomaticPolicyPayload } from './automatic-compaction-policy.ts'
 import { SharedToolEventMapper, SharedToolReceipts, recordSharedToolResult } from './shared-tool-results.ts'
 import { PersistedNativeTasks } from './native-task-state.ts'
 import { federatedError } from './harness-errors.ts'
@@ -461,6 +462,9 @@ export class FederatedHarnessRuntime extends Service {
   private nativeCompaction: NativeHandoffCompaction | undefined
   /** Signals of admitted turn proposals that must not dispatch a native pressure summary. */
   private readonly handoffCompactionGuards = new Map<Agent['id'], AbortSignal>()
+  private readonly automaticCapabilities = new AutomaticCompactionCapabilities()
+  private readonly preparedSteps = new WeakMap<PreStepPayload, Promise<{ state: FederatedSessionState; harness: HarnessId; returningNative: boolean }>>()
+  private readonly automaticRoutes = new WeakMap<Agent, { signal: AbortSignal; harness: HarnessId }>()
   /** Next frame revision per Agent: the stream contract counts across the lifecycle. */
   private readonly streamFrameRevisions = new WeakMap<Agent, number>()
   /** Sessions whose remembered permission preset this host lifetime already applied. */
@@ -553,10 +557,28 @@ export class FederatedHarnessRuntime extends Service {
     // projector's steps corrupted the stored log (session-bb8b8cb2,
     // 2026-11-08, repaired by renumbering).
     this.rearmPreStepListener()
+    ctx.on('dsh-lab/compaction/automatic-policy', async (raw, next) => {
+      const payload = raw as AutomaticPolicyPayload<PreStepPayload>
+      if (isFederatedMember(payload.agent.session) || !this.automaticCapabilities.observe(payload)) return next()
+      if (payload.preStep !== undefined) {
+        if (payload.preStep.agent !== payload.agent || payload.preStep.signal !== payload.signal) return next()
+        const route = await this.prepareStep(payload.preStep)
+        payload.signal.throwIfAborted()
+        if (route.harness !== 'dsh') return { kind: 'skip', reason: 'external-harness' }
+        if (route.returningNative) return { kind: 'skip', reason: 'handoff-managed' }
+      } else {
+        const route = this.automaticRoutes.get(payload.agent)
+        if (route?.signal === payload.signal && route.harness !== 'dsh') {
+          return { kind: 'skip', reason: 'external-harness' }
+        }
+      }
+      return next()
+    }, { global: true })
     ctx.on('llm/stream', (options, next) => {
       if (options.purpose !== 'compaction' || options.sessionId === undefined
-        || options.signal === undefined || this.handoffCompactionGuards.get(options.sessionId) !== options.signal) return next()
-      // No per-turn policy hook exists on the official compactor. Reject this
+        || options.signal === undefined || this.handoffCompactionGuards.get(options.sessionId) !== options.signal
+        || this.automaticCapabilities.active(options.sessionId, options.signal)) return next()
+      // Legacy presets have no active per-step policy capability. Reject this
       // auxiliary request before it reaches a provider; keep the other pre-step
       // listeners and the official compactor's transaction/error handling.
       return (async function* () {
@@ -564,7 +586,10 @@ export class FederatedHarnessRuntime extends Service {
       })()
     }, { global: true, prepend: true })
     ctx.on('session/event', (session, event) => {
-      if (event.type === 'turn/end') this.handoffCompactionGuards.delete(session.id)
+      if (event.type === 'turn/end') {
+        this.handoffCompactionGuards.delete(session.id)
+        this.automaticCapabilities.clear(session.id)
+      }
     })
     ctx.effect(() => () => {
       if (this.toolRequestPoller !== undefined) clearInterval(this.toolRequestPoller)
@@ -609,6 +634,7 @@ export class FederatedHarnessRuntime extends Service {
         .catch(error => this.ctx.logger.warn('federated-harness: discarded background wake cleanup failed: %s', String(error)))
     }, { global: true })
     ctx.on('agent/disposed', async ({ agent }) => {
+      this.automaticCapabilities.clear(agent.session.id)
       await Promise.all([...this.providers.values()].map(provider => provider.closeSession?.(agent.session.id)))
         .catch(error => this.ctx.logger.warn('federated-harness: session cleanup failed: %s', String(error)))
     }, { global: true })
@@ -1103,11 +1129,15 @@ export class FederatedHarnessRuntime extends Service {
     this.preStepDisposer = this.ctx.on('agent/pre-step', listener, { prepend: true })
   }
 
-  private async preStep(
-    payload: PreStepPayload,
-    next: () => Promise<PreStepDecision>,
-  ): Promise<PreStepDecision> {
-    if (isFederatedMember(payload.agent.session)) return next()
+  private prepareStep(payload: PreStepPayload): Promise<{ state: FederatedSessionState; harness: HarnessId; returningNative: boolean }> {
+    const previous = this.preparedSteps.get(payload)
+    if (previous !== undefined) return previous
+    const pending = this.prepareStepRoute(payload)
+    this.preparedSteps.set(payload, pending)
+    return pending
+  }
+
+  private async prepareStepRoute(payload: PreStepPayload): Promise<{ state: FederatedSessionState; harness: HarnessId; returningNative: boolean }> {
     let state = await this.state.read(payload.agent.session)
     if (this.state.isUnpersisted(payload.agent.session)) {
       const recovered = inheritedHarnessSelection(payload.agent.session, this.providers, state.selected.mode)
@@ -1153,7 +1183,6 @@ export class FederatedHarnessRuntime extends Service {
     }
     this.syncRememberedPermission(payload.agent.session)
     const harness = state.selected.harness
-    const permission = this.permission(payload.agent.session)
     // Older versions dropped lastRunHarness before the first native request,
     // even when that request overflowed. Only visible assistant output can
     // establish that a native turn has actually superseded the external leg.
@@ -1168,6 +1197,19 @@ export class FederatedHarnessRuntime extends Service {
     // A previous native header can make downstream pressure listeners try a
     // full-prefix summary. Bound the external history before delegating.
     const returningNative = harness === 'dsh' && state.lastRunHarness !== undefined
+    this.automaticRoutes.set(payload.agent, { signal: payload.signal, harness })
+    return Object.freeze({ state, harness, returningNative })
+  }
+
+  private async preStep(
+    payload: PreStepPayload,
+    next: () => Promise<PreStepDecision>,
+  ): Promise<PreStepDecision> {
+    if (isFederatedMember(payload.agent.session)) return next()
+    const prepared = await this.prepareStep(payload)
+    let state = prepared.state
+    const { harness, returningNative } = prepared
+    const permission = this.permission(payload.agent.session)
     const prepareNative = returningNative && payload.messages.length > 0 && !payload.signal.aborted
       && !payload.messages.some(message => message.source.kind === 'federated-background')
     // External turns still run DSH's pre-step policies. An incoming native
