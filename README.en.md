@@ -33,6 +33,23 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
 
 </div>
 
+## Local single-package automatic compaction variant
+
+This fork's local variant puts the Together Host and automatic compaction backend in one `dsh-harness-together` installation directory, exposing the backend at `dsh-harness-together/compaction-ownership`. No separate `@local/dsh-compaction-ownership` installation is required. Complete source, official snapshots and offline checks live in [`local-compaction/`](local-compaction/README.md). The root build and bundle declarations remain the generic Together source entry points; **only the following local build output contains the combined variant**.
+
+Run from this repository root:
+
+```sh
+ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' local-compaction/scripts/build.mjs
+ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --expose-internals local-compaction/scripts/check.mjs '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh' '.'
+```
+
+The unified directory is `local-compaction/artifacts/together/`, the archive is `local-compaction/artifacts/together-automatic-compaction.tgz`, and the complete checksum inventory is `local-compaction/artifacts/build-manifest.json`. The build reuses the existing local esbuild and installed Together baseline, preserving Client, MCP, permissions and unrelated bytes. Five full preset overrides replace only their isolated backend; the Host provides no global compaction service.
+
+This offline delivery targets this machine's DSH **0.3.0-rc.2** and official application path. The verifier moves with the package; official modules still use absolute URLs to the same application instance. Version or hash drift refuses loading; an application upgrade or move requires rebuilding, acceptance and review. No installation, activation or HMR occurred. Live models, rendered UI, generic build, full typecheck and Vitest are unverified. Any old standalone backend layer must be removed in a future authorized deployment window; running tasks and historical two-package artifacts remain untouched.
+
+
+
 <br />
 
 ## Highlights

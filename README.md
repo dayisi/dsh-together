@@ -33,6 +33,23 @@
 
 </div>
 
+## 本机单包自动压缩变体
+
+此 fork 的本机变体将 Together Host 与自动压缩后端放在同一个 `dsh-harness-together` 安装目录，通过 `dsh-harness-together/compaction-ownership` 子路径提供后端，无需单独安装 `@local/dsh-compaction-ownership`。完整源码、官方来源快照和离线验收入口在 [`local-compaction/`](local-compaction/README.md)。根目录的标准构建和 bundle 声明仍是通用 Together 源码入口；**只有下述本机构建产物包含合包变体**。
+
+在此仓库根运行：
+
+```sh
+ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' local-compaction/scripts/build.mjs
+ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --expose-internals local-compaction/scripts/check.mjs '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh' '.'
+```
+
+统一目录为 `local-compaction/artifacts/together/`，归档为 `local-compaction/artifacts/together-automatic-compaction.tgz`，完整校验清单为 `local-compaction/artifacts/build-manifest.json`。构建复用本机已有 esbuild 和已安装 Together 基线，保留 Client、MCP、权限及无关文件原始字节；五个完整 preset 覆盖只替换隔离后端，Host 不提供全局压缩服务。
+
+这是固定当前本机 DSH **0.3.0-rc.2** 和官方应用路径的离线交付。校验器随包移动；官方模块仍固定为同一应用实例的绝对 URL，版本或哈希漂移会拒载，应用升级或移动后须重建、验收、审核。未安装、启用或触发 HMR，也未验证真实模型、运行界面、通用 build、全量类型检查或 Vitest。未来部署若有旧独立后端覆盖层，须在获授权窗口协调移除；当前运行任务及旧两包历史产物保持原状。
+
+
+
 <br />
 
 ## 核心特色

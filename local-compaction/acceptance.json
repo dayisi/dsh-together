@@ -1,0 +1,73 @@
+{
+  "task": "task-6",
+  "baseCommit": "75ec9e8414f602c80fb8ecb6609be136f58e44ce",
+  "branch": "fix/automatic-compaction-policy",
+  "installation": "not installed",
+  "checks": {
+    "A": {
+      "command": "ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' local-compaction/scripts/build.mjs",
+      "exitCode": 0,
+      "tail": [
+        "BUILD OK: one Together package; internal backend/verifier; five full preset overrides",
+        "Unchanged Together files: 1211; pinned official modules: 37",
+        "No installation, activation, network calls or session operations performed.",
+        "Archive SHA256: 49f0fb17f088a221d10dc2558b92d79ddc5545bd4013935bbe5714d1be799286"
+      ]
+    },
+    "B": {
+      "command": "ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --expose-internals local-compaction/scripts/check.mjs '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh' '.'",
+      "exitCode": 0,
+      "tail": [
+        "PASS external skip; automaticFirst=false: {\"start\":0,\"errors\":0,\"summary\":0,\"prune\":0,\"llm\":0,\"downstream\":1,\"originalOverflowPreserved\":true,\"preparations\":1,\"originalPayload\":true,\"frozenRoute\":true}",
+        "PASS external skip; automaticFirst=true: {\"start\":0,\"errors\":0,\"summary\":0,\"prune\":0,\"llm\":0,\"downstream\":1,\"originalOverflowPreserved\":true,\"preparations\":1,\"originalPayload\":true,\"frozenRoute\":true}",
+        "PASS native automatic semantics: {\"pressureSummary\":1,\"modelSwitchHardFailure\":true,\"pressureFailureContinues\":true,\"overflowDurableRetry\":true}",
+        "PASS manual compaction: {\"compactNow\":true,\"compactRegion\":true,\"realErrorRetained\":true}",
+        "PASS managed handoff; automaticFirst=false: {\"explicitHandoffs\":1,\"laterNativeSummary\":true,\"nativeOverflowNotSkipped\":true}",
+        "PASS managed handoff; automaticFirst=true: {\"explicitHandoffs\":1,\"laterNativeSummary\":true,\"nativeOverflowNotSkipped\":true}",
+        "PASS isolation, cancellation and expired capability: {\"concurrentSessions\":true,\"mismatchedSignalRuns\":true,\"cancellationPreserved\":true,\"disposedFallback\":true}",
+        "PASS legacy fallback: {\"compactionGuardError\":1,\"providerCalls\":0}",
+        "PASS actual summary cancellation: {\"abortedSummary\":true,\"noSummaryCommit\":true,\"noOverflowRetry\":true}",
+        "PASS single package real Host and permission Loader mount: {\"actualHostMounted\":true,\"permissionMounted\":true,\"sharedPackageBackend\":true,\"hostGlobalCompaction\":false,\"migrationChild\":false}",
+        "PASS five complete declarations and rollback: {\"presets\":5,\"hostRowsDisabled\":true,\"fullConfigAndJsExpressionsPreserved\":true}",
+        "PASS actual full Loader and preset mounts: {\"presets\":5,\"isolatedServices\":5,\"modules\":[{\"preset\":\"chat\",\"count\":5},{\"preset\":\"minimal\",\"count\":7},{\"preset\":\"ptc\",\"count\":25},{\"preset\":\"cordis\",\"count\":26},{\"preset\":\"standard\",\"count\":27}],\"policyCalls\":[1,1,1,1,1]}",
+        "PASS old and new preset revisions coexist and rollback: {\"retainedLocalRevisions\":5,\"officialRevisions\":5,\"existingAgentsUnchanged\":true,\"oldBackendFallback\":true}",
+        "PASS all retained backend scopes released: {\"expiredScopes\":5}",
+        "PASS actual archive members and negative checks: {\"archiveFiles\":1230,\"archiveDirectories\":18,\"appleDoubleFiles\":616,\"directoryManifestAndArchiveHashesEqual\":true,\"negativeChecksRejected\":[\"missingAppleDouble\",\"wrongBytes\",\"duplicate\",\"traversal\",\"absolutePath\",\"symlink\",\"extraMember\",\"missingDirectory\",\"extraDirectory\",\"manifestHashDrift\"]}",
+        "PASS source drift refusal, payload checksums and paired notes: {\"officialPins\":37,\"unchangedPayloadFiles\":1211,\"versionMismatchRejected\":true,\"hashMismatchRejected\":true,\"visualRendering\":\"not verified\"}",
+        "PASS relocated package independent process: {\"oldDirectoryReadsDenied\":true,\"oldDirectoryModulesDenied\":true,\"allScenariosRepeated\":true,\"result\":\"CHECK OK: 16 scenarios\"}",
+        "CHECK OK: 17 scenarios"
+      ]
+    },
+    "C": {
+      "command": "git diff --check",
+      "exitCode": 0,
+      "tail": []
+    },
+    "D": {
+      "command": "git -C /Users/tim/projects/dsh-lab diff --check",
+      "exitCode": 0,
+      "tail": []
+    }
+  },
+  "archiveSha256": "49f0fb17f088a221d10dc2558b92d79ddc5545bd4013935bbe5714d1be799286",
+  "verified": {
+    "scenarios": 17,
+    "migrationScenarios": 16,
+    "archiveFiles": 1230,
+    "archiveDirectories": 18,
+    "appleDoubleFiles": 616,
+    "unchangedBaselineFiles": 1211,
+    "officialPins": 37,
+    "negativeArchiveChecks": 10
+  },
+  "unverified": [
+    "installation, activation and HMR",
+    "rendered metadata and icons",
+    "live model requests",
+    "generic build, complete typecheck and Vitest"
+  ],
+  "limitations": [
+    "DSH 0.3.0-rc.2 and official application path are pinned; build also requires the existing local Together baseline and esbuild path.",
+    "Existing third-party Host dependency resolution is preserved; only the companion backend and verifier dependency is removed."
+  ]
+}

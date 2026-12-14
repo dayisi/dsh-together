@@ -1,0 +1,6 @@
+artifacts/
+lib/
+runtime-pins.json
+__pycache__/
+!sources/compaction-basic/lib/
+!sources/compaction-basic/lib/index.js
