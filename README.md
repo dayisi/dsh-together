@@ -44,9 +44,9 @@ ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --expose-internals local-compaction/scripts/check.mjs '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh' '.'
 ```
 
-统一目录为 `local-compaction/artifacts/together/`，归档为 `local-compaction/artifacts/together-automatic-compaction.tgz`，完整校验清单为 `local-compaction/artifacts/build-manifest.json`。构建复用本机已有 esbuild 和已安装 Together 基线，保留 Client、MCP、权限及无关文件原始字节；五个完整 preset 覆盖只替换隔离后端，Host 不提供全局压缩服务。
+stage 目录 `local-compaction/artifacts/together/` 仅供检查和打包，不支持 `link:` 或裸目录安装；`file:` 目录安装未验证，不推荐。未来获授权的部署窗口只通过官方 `plugin_manager` 或 Plugins 入口，以 `file:<绝对路径>/together-automatic-compaction.tgz` 安装一个 Together 包；归档为 `local-compaction/artifacts/together-automatic-compaction.tgz`，完整校验清单为 `local-compaction/artifacts/build-manifest.json`。构建复用本机已有 esbuild 和已安装 Together 基线，保留 Client、MCP、权限及无关文件原始字节；五个完整 preset 覆盖只替换隔离后端，Host 不提供全局压缩服务。
 
-这是固定当前本机 DSH **0.3.0-rc.2** 和官方应用路径的离线交付。校验器随包移动；官方模块仍固定为同一应用实例的绝对 URL，版本或哈希漂移会拒载，应用升级或移动后须重建、验收、审核。未安装、启用或触发 HMR，也未验证真实模型、运行界面、通用 build、全量类型检查或 Vitest。未来部署若有旧独立后端覆盖层，须在获授权窗口协调移除；当前运行任务及旧两包历史产物保持原状。
+这是固定当前本机 DSH **0.3.0-rc.2** 和官方应用路径的离线交付。校验器随包移动；官方模块仍固定为同一应用实例的绝对 URL，版本或哈希漂移会拒载，应用升级或移动后须重建、验收、审核。Host 还保留原第三方 Claude SDK、MCP SDK 和 vscode-jsonrpc 的本机绝对路径；stage 与迁移测试复用未改动的旧 profile/node_modules，不能证明替换安装后的依赖布局。只有当前 profile 的版本冲突和 hoist 布局不变时，tgz 安装才预计保留这三条路径；真实安装及后续 hoist 变化均未验证。部署时须在加载前逐项核对 `build-manifest.json` 的 `dependencies` 中三条第三方路径存在且可解析，失败则中止激活并回退。未安装、启用或触发 HMR，也未验证真实模型、运行界面、通用 build、全量类型检查或 Vitest。未来部署若有旧独立后端覆盖层，须在获授权窗口协调移除；当前运行任务及旧两包历史产物保持原状。
 
 
 

@@ -1,6 +1,6 @@
 {
-  "task": "task-6",
-  "baseCommit": "75ec9e8414f602c80fb8ecb6609be136f58e44ce",
+  "task": "task-8",
+  "baseCommit": "0751fc982a5e0865bb6ea50e3a66e69f7718d40e",
   "branch": "fix/automatic-compaction-policy",
   "installation": "not installed",
   "checks": {
@@ -11,7 +11,7 @@
         "BUILD OK: one Together package; internal backend/verifier; five full preset overrides",
         "Unchanged Together files: 1211; pinned official modules: 37",
         "No installation, activation, network calls or session operations performed.",
-        "Archive SHA256: 49f0fb17f088a221d10dc2558b92d79ddc5545bd4013935bbe5714d1be799286"
+        "Archive SHA256: 160b178763f74b3808543183782cabdcce2b12366445338785346f0d29b3c58b"
       ]
     },
     "B": {
@@ -49,7 +49,7 @@
       "tail": []
     }
   },
-  "archiveSha256": "49f0fb17f088a221d10dc2558b92d79ddc5545bd4013935bbe5714d1be799286",
+  "archiveSha256": "160b178763f74b3808543183782cabdcce2b12366445338785346f0d29b3c58b",
   "verified": {
     "scenarios": 17,
     "migrationScenarios": 16,
@@ -64,10 +64,15 @@
     "installation, activation and HMR",
     "rendered metadata and icons",
     "live model requests",
-    "generic build, complete typecheck and Vitest"
+    "generic build, complete typecheck and Vitest",
+    "real tgz replacement installation, post-install third-party dependency paths and later profile hoist changes"
   ],
   "limitations": [
     "DSH 0.3.0-rc.2 and official application path are pinned; build also requires the existing local Together baseline and esbuild path.",
-    "Existing third-party Host dependency resolution is preserved; only the companion backend and verifier dependency is removed."
-  ]
+    "Stage is for inspection and packaging only. link: and bare-directory installation are unsupported; file: directory installation is unverified and not recommended. In a future authorized window, install one Together package through official plugin_manager or Plugins using only file:<absolute-path>/together-automatic-compaction.tgz.",
+    "Existing third-party Claude SDK, MCP SDK and vscode-jsonrpc absolute paths are retained outside official runtime pins. Stage and relocation tests reuse the unchanged old profile/node_modules and cannot establish the layout after replacement installation.",
+    "A tgz installation is expected to preserve the three third-party paths only while current profile version conflicts and hoist layout remain unchanged. Before loading, verify all three paths in build-manifest.json dependencies exist and resolve; abort activation and roll back on failure, then rebuild and review for the new layout."
+  ],
+  "buildManifestSha256": "49f556ca3ddaf02d85e19510e8930333351758b8edc5d9fdf31bdae5b2ec5b8a",
+  "runtimePinsSha256": "163918a98e5cf6478f0b2a7637dcdc85e324eea6e35590c2aabe655ddad29461"
 }
