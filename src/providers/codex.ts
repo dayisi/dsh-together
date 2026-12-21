@@ -1,3 +1,4 @@
+import { compactCodexThread } from './codex-compact.ts'
 import { NativeQuotaCache, codexQuota, type NativeQuotaSlot } from '../native-quota.ts'
 import { nativeHarnessError } from '../harness-errors.ts'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -243,7 +244,7 @@ export function ensureStaticMcpConfig(home: string, sessionsRoot: string): void 
   }
 }
 
-async function stopAppServer(protocol: CodexAppServerProtocol, child: SubprocessHandle): Promise<void> {
+async function stopAppServer(protocol: Pick<CodexAppServerProtocol, 'close'>, child: SubprocessHandle): Promise<void> {
   protocol.close()
   try {
     child.stdin?.end()
@@ -303,6 +304,7 @@ export class CodexManagedProvider implements HarnessProvider {
   readonly info: HarnessProviderInfo
   /** Turns this provider drives, so DSH quitting stops every one of them. */
   private readonly live = new Set<LiveTurn>()
+  private readonly compacting = new Map<AbortController, Promise<void>>()
 
   constructor(
     private readonly ctx: Context,
@@ -404,7 +406,7 @@ export class CodexManagedProvider implements HarnessProvider {
   async prepareAccountSwitch(): Promise<void> {
     if (resolve(resolveCodexHome(this.config)) !== join(homedir(), '.codex')
       || (this.config.env.HOME && resolve(this.config.env.HOME) !== homedir())) throw new Error('HARNESS_CUSTOM_HOME')
-    if (this.live.size || this.quota.probing) throw new Error('HARNESS_BUSY')
+    if (this.live.size || this.compacting.size || this.quota.probing) throw new Error('HARNESS_BUSY')
     await this.quota.forget()
   }
 
@@ -475,6 +477,31 @@ export class CodexManagedProvider implements HarnessProvider {
       await close()
       facts.exit = await child.done.catch(() => undefined)
       throw error
+    }
+  }
+
+  async compactThread(thread: string, cwd: string, signal: AbortSignal): Promise<void> {
+    const controller = new AbortController()
+    const deadline = AbortSignal.any([controller.signal, signal, AbortSignal.timeout(this.config.recoverDeadlineMs)])
+    const operation = this.runCompaction(thread, cwd, deadline, controller)
+    this.compacting.set(controller, operation)
+    try { await operation } finally { this.compacting.delete(controller) }
+  }
+
+  private async runCompaction(thread: string, cwd: string, signal: AbortSignal, controller: AbortController): Promise<void> {
+    const launch = await this.resolveAppServerLaunch(signal)
+    signal.throwIfAborted()
+    const child = this.ctx.subprocess.spawn({
+      argv: [...launch.argv, 'app-server'], cwd, env: launch.env, signal,
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: MODEL_PROBE_STDERR_BYTES } },
+      graceMs: this.config.disposeGraceMs,
+    })
+    const transport = new JsonRpcLineTransport(child.stdout!, child.stdin!)
+    void child.done.then(() => controller.abort(new Error('Codex exited before confirming compaction')), error => controller.abort(error))
+    try {
+      await compactCodexThread(transport, launch.clientVersion, thread, cwd, signal)
+    } finally {
+      await stopAppServer(transport, child)
     }
   }
 
@@ -592,6 +619,8 @@ export class CodexManagedProvider implements HarnessProvider {
    * Session that asked for it, and the thread record keeps what it had reached.
    */
   async dispose(): Promise<void> {
+    for (const controller of this.compacting.keys()) controller.abort()
+    await Promise.allSettled(this.compacting.values())
     const live = [...this.live]
     this.live.clear()
     await Promise.all(live.map(async turn => {

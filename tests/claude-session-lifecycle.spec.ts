@@ -136,6 +136,24 @@ async function value<T>(pipe: Pipe<T>): Promise<T> {
 }
 
 describe('Claude native session lifecycle', () => {
+  it('replaces the SDK slash menu on change without exposing terminal-only commands', async () => {
+    const f = fixture()
+    const onCommands = vi.fn()
+    const running = f.provider.runTurn(f.turn({ model: 'deepseek-v4.1-flash', onCommands }))
+    const q = await value(f.calls)
+    await value(q.prompts)
+    q.output.push({ type: 'system', subtype: 'init', session_id: 'native-session', model: 'deepseek-v4.1-flash',
+      slash_commands: ['review', 'local'], terminal_slash_commands: ['local'] } as SDKMessage)
+    q.output.push({ type: 'system', subtype: 'commands_changed', session_id: 'native-session', uuid: 'update', commands: [
+      { name: 'local', description: 'Local only', argumentHint: '' },
+      { name: 'fix', description: 'Fix files', argumentHint: '<file>' },
+    ] } as SDKMessage)
+    q.output.push(result())
+    const settled = await running
+    expect(onCommands.mock.calls[0]).toEqual(['native-session', [{ name: 'review', description: '/review' }]])
+    expect(settled.binding.commands).toEqual([{ name: 'fix', description: 'Fix files', hint: '<file>' }])
+  })
+
   it('forwards a gateway capability mapping without changing the selected model or system append', async () => {
     const modelOverrides = { 'claude-opus-4-7': 'deepseek-v4.1-flash' }
     const f = fixture(modelOverrides)

@@ -268,6 +268,12 @@ dsh plugin --profile web add dsh-harness-together
 ### 第三步：在对话中随时切换
 像平时一样发起对话，想换引擎时点开右下角模型选择器（或输入 `/harness`），选好目标引擎与模型，在**同一条对话**里发送下一条消息即可接力。
 
+**手动压缩。** 在空闲的会话里输入 `/hcompact`，从指令菜单选择后搜索「笔记」或 `notes`，也可以直接发送 `/hcompact notes`。DSH 的 `auto` 和 `summary` 立即使用原生摘要，`notes` 和 `minimal` 分别使用笔记与摘录、精简交接，不调用摘要模型。官方 `/compact` 保持不变。
+
+外部引擎会在**下一条用户消息**开启新线程，保留 DSH 对话记录。`auto` 优先使用近期笔记，`summary` 请原线程总结，`notes` 使用笔记与摘录，`minimal` 只带必要的交接信息。用 `/hcompact status` 查看安排，`/hcompact cancel` 取消。已连接的 Codex 还支持 `/codex-compact` 或 `/hcompact native`，立即压缩原线程。
+
+**引擎指令。** Claude Code 或支持命令发现的 ACP 线程上报目录后，在输入框键入 `/` 即可按名称补全。比如 `/repo:review` 会显示为 `/claude-repo-review`，选中后按提示填写参数并发送。菜单只显示当前线程的指令；终端专用、未上报或名称冲突的指令不显示。
+
 ---
 
 ## 集成方式与责任说明

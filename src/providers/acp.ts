@@ -1,4 +1,5 @@
 /** Shared ACP turn driver; product launch details are supplied by the Host profile. */
+import { nativeCommands, type NativeCommand } from '../session-commands.ts'
 import { nativeTodos } from '../native-tasks.ts'
 import { createLlmError, type FederatedFailureCode } from '../harness-errors.ts'
 import { Buffer } from 'node:buffer'
@@ -526,6 +527,8 @@ export class AcpManagedProvider implements HarnessProvider {
     this.active.set(key, active)
     void child.done.then(() => active.connection?.close(createLlmError('ACP process exited', 'FEDERATED_HARNESS_PROCESS_EXIT')), () => active.connection?.close(createLlmError('ACP process failed', 'FEDERATED_HARNESS_PROCESS_EXIT')))
     let sessionId: string | undefined
+    // session/new can emit updates before its response reveals the new id.
+    const catalogs = new Map<string, NativeCommand[]>()
     let activePrompt: AcpPrompt | undefined
     let promptAccepted: Promise<void> | undefined
     const pendingSteers: QueuedSteer[] = []
@@ -630,9 +633,18 @@ export class AcpManagedProvider implements HarnessProvider {
           }
         }
         if (isRequest) throw new Error('Unsupported ACP client method')
-        if (method !== 'session/update' || activePrompt === undefined || frame?.sessionId !== sessionId) return
-        const update = acpObject(frame?.update)
+        if (method !== 'session/update' || typeof frame?.sessionId !== 'string'
+          || (sessionId !== undefined && frame.sessionId !== sessionId)) return
+        const update = acpObject(frame.update)
         const kind = update?.sessionUpdate
+        if (kind === 'available_commands_update') {
+          if (sessionId === undefined && catalogs.size >= 8 && !catalogs.has(frame.sessionId)) return
+          const commands = nativeCommands(update?.availableCommands)
+          catalogs.set(frame.sessionId, commands)
+          if (sessionId !== undefined) request.onCommands?.(sessionId, commands)
+          return
+        }
+        if (activePrompt === undefined || sessionId === undefined) return
         if (kind === 'plan') {
           const todos = nativeTodos(update?.entries)
           if (todos !== undefined) {
@@ -841,7 +853,13 @@ export class AcpManagedProvider implements HarnessProvider {
         pendingSteers.push({ message, accept: delivery.resolve, reject: delivery.reject })
         await delivery.promise
       })
-      let stopReason = await runPrompt([...(nativeSystemPrompt ? [] : systemBlocks.map(block => block.text)), ...turnBlocks], request.images, () => {
+      const instructions = nativeSystemPrompt ? [] : systemBlocks.map(block => block.text)
+      if (request.nativeCommand && !(catalogs.get(sessionId) ?? request.binding?.commands)?.some(row => row.name === request.nativeCommand)) {
+        throw new Error(`ACP no longer advertises /${request.nativeCommand}`)
+      }
+      // ACP recognizes the slash at the beginning of the first text block only.
+      const blocks = request.nativeCommand ? [...turnBlocks, ...instructions] : [...instructions, ...turnBlocks]
+      let stopReason = await runPrompt(blocks, request.images, () => {
         if (!nativeSystemPrompt) for (const { text } of systemBlocks) request.onInstructions?.('prefix', text)
         if (request.structuredHandoff !== undefined) {
           if (request.structuredHandoff.context) request.onInstructions?.('prefix', request.structuredHandoff.context)
@@ -870,7 +888,8 @@ export class AcpManagedProvider implements HarnessProvider {
         )
       }
       flush('final')
-      return { binding: { ...binding, cursor: binding.cursor + 1 }, status: stopReason === 'cancelled' ? 'interrupted' : 'completed' }
+      const commands = catalogs.get(sessionId)
+      return { binding: { ...binding, ...(commands && { commands }), cursor: binding.cursor + 1 }, status: stopReason === 'cancelled' ? 'interrupted' : 'completed' }
     } finally {
       try {
         // An abort can race the state write started by a native notification.

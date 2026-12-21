@@ -24,7 +24,9 @@ import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-attachment'
 import { ToolCallId, type UserMessage, type GenerateOptions, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
-import type {} from '@deepseek-ai/dsh-commands'
+import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
+import { NativeCommandDirectory } from './command-directory.ts'
+import { clearCompaction, currentThread, isCompactMode, type NativeCommand } from './session-commands.ts'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import type {} from '@deepseek-ai/dsh-user-approval'
@@ -646,6 +648,9 @@ export class FederatedHarnessRuntime extends Service {
   private readonly state: FederatedStateStore
   private readonly catalog: HarnessCatalog | undefined
   private nativeCompaction: NativeHandoffCompaction | undefined
+  private manualCompaction: NativeHandoffCompaction | undefined
+  private directory: NativeCommandDirectory | undefined
+  private readonly disposedAgents = new WeakSet<Agent>()
   /** Signals of admitted turn proposals that must not dispatch a native pressure summary. */
   private readonly handoffCompactionGuards = new Map<Agent['id'], AbortSignal>()
   /** Next frame revision per Agent: the stream contract counts across the lifecycle. */
@@ -733,6 +738,14 @@ export class FederatedHarnessRuntime extends Service {
         if (this.nativeCompaction === engine) this.nativeCompaction = undefined
       })
     })
+    // Manual checkpoints require the SessionStore on the engine's own context.
+    ctx.isolate('compaction').inject(['tokenMeter', 'sessions'], scope => {
+      const engine = new NativeHandoffCompaction(scope)
+      this.manualCompaction = engine
+      scope.effect(() => () => {
+        if (this.manualCompaction === engine) this.manualCompaction = undefined
+      })
+    })
     this.state = new FederatedStateStore(
       config.handoffRoot ?? DEFAULT_HANDOFF_ROOT,
       config.newConversationDefaults,
@@ -775,7 +788,9 @@ export class FederatedHarnessRuntime extends Service {
           const teamMode = readRemoteBridgeSettings(this.config.remoteSettingsPath).agentTeamMode ?? DEFAULT_AGENT_TEAM_MODE
           await syncAgentTeamMode(this.ctx as unknown as ServiceLookup, agent, teamMode)
         }
-        if ((await this.state.read(agent.session)).selected.harness === 'dsh') {
+        const initial = await this.state.read(agent.session)
+        this.syncCommands(agent, initial)
+        if (initial.selected.harness === 'dsh') {
           await this.initializeNativeEffort(agent, signal)
         }
       } catch (error: unknown) {
@@ -812,10 +827,21 @@ export class FederatedHarnessRuntime extends Service {
         .catch(error => this.ctx.logger.warn('federated-harness: discarded background wake cleanup failed: %s', String(error)))
     }, { global: true })
     ctx.on('agent/disposed', async ({ agent }) => {
+      this.disposedAgents.add(agent)
+      this.directory?.clear(agent)
       await Promise.all([...this.providers.values()].map(provider => provider.closeSession?.(agent.session.id)))
         .catch(error => this.ctx.logger.warn('federated-harness: session cleanup failed: %s', String(error)))
     }, { global: true })
     ctx.inject(['commands'], (commandCtx) => {
+      const directory = new NativeCommandDirectory(commandCtx, agent => this.state.read(agent.session),
+        (invocation, thread) => this.compactCommand(invocation, thread))
+      this.directory = directory
+      commandCtx.effect(() => () => { if (this.directory === directory) this.directory = undefined })
+      commandCtx.commands.register({
+        name: 'hcompact', description: 'Together · 压缩当前会话 / Compact the current conversation',
+        input: { hint: '[auto|summary|notes|minimal|native|status|cancel]' },
+        handler: invocation => this.compactCommand(invocation),
+      })
       commandCtx.commands.register({
         name: 'harness',
         description: 'Show or select the Harness and mode',
@@ -844,6 +870,98 @@ export class FederatedHarnessRuntime extends Service {
         },
       })
     })
+  }
+
+  private syncCommands(agent: Agent, state: FederatedSessionState): void {
+    if (this.disposedAgents.has(agent) || isFederatedMember(agent.session)) return
+    const harness = state.selected.harness
+    if (harness === 'dsh' || !this.providers.has(harness)) return this.directory?.clear(agent)
+    this.directory?.sync(agent, state, this.providers.get(harness)?.compactThread !== undefined)
+  }
+
+  private async updateCommands(agent: Agent, harness: ExternalHarnessId, thread: string, commands: readonly NativeCommand[]): Promise<void> {
+    const before = await this.state.read(agent.session)
+    if (this.disposedAgents.has(agent)) return
+    const binding = before.bindings[harness]
+    if (binding?.nativeSessionId !== thread || JSON.stringify(binding.commands) === JSON.stringify(commands)) return
+    const state = await this.state.update(agent.session, current => {
+      const previous = current.bindings[harness]
+      if (previous?.nativeSessionId !== thread) return current
+      return { ...current, bindings: { ...current.bindings, [harness]: { ...previous, commands } } }
+    })
+    this.syncCommands(agent, state)
+  }
+
+  private async compactCommand(invocation: CommandInvocation, nativeThread?: string): Promise<CommandResult> {
+    const { agent, signal, commandId } = invocation
+    const arg = invocation.rawInput.trim()
+    const mode = nativeThread ? 'native' : arg || 'auto'
+    const error = (text: string): CommandResult => ({ kind: 'error', text })
+    if (nativeThread && arg) return error('Usage: /codex-compact')
+    if (!isCompactMode(mode) && mode !== 'native' && mode !== 'status' && mode !== 'cancel') {
+      return error('Usage: /hcompact [auto|summary|notes|minimal|native|status|cancel]')
+    }
+    if (isFederatedMember(agent.session)) return error('Compact the parent conversation instead.')
+    try {
+      const state = await this.state.read(agent.session)
+      signal.throwIfAborted()
+      const harness = state.selected.harness
+      if (mode === 'status') return { kind: 'success', text: state.pendingCompaction
+        ? `${harness} · ${state.pendingCompaction.mode}: 下一条用户消息将开启新线程。` : `${harness} · 没有待执行的压缩。` }
+      if (agent.status !== 'idle') return error('请等待当前会话空闲后再压缩。')
+      if (mode === 'cancel' && !state.pendingCompaction) return { kind: 'success', text: '没有待执行的压缩。' }
+      if (mode !== 'cancel' && !agent.session.deriveMessages().length) return { kind: 'success', text: '还没有可压缩的对话。' }
+      if (harness === 'dsh') {
+        if (!isCompactMode(mode)) return error('DSH 支持 auto、summary、notes 和 minimal。')
+        let result
+        if (mode === 'notes' || mode === 'minimal') {
+          const custom = this.manualCompaction
+          const cwd = agent.session.header.cwd
+          if (!cwd || !custom) return error('笔记和精简模式需要工作区和会话存储。')
+          const limits = this.resolveHandoffLimits()
+          const budget = await custom.checkpointBudget(agent, undefined, [], limits.summaryBudgetTokens, signal)
+          result = await custom.manual(agent, budget, async () => (await this.prepareHandoff({
+            agent, turn: 0, firstStep: 1, parentSignal: signal, state, target: 'dsh', currentMessages: [],
+            limits: { ...limits, summaryBudgetTokens: budget }, requestedMode: mode,
+            directory: this.state.handoffDirectoryFor(cwd, agent.session.id), workspaceCwd: cwd,
+            emitFrame: () => {}, nextRevision: () => 0, contextTool: false, recordCard: false,
+          })).envelope, signal, commandId)
+        } else {
+          const engine = agent.ctx.get('compaction')
+          if (!engine) return error('当前 DSH 未启用压缩服务。')
+          result = await engine.compactNow(agent, signal, commandId)
+        }
+        if (!result) return { kind: 'success', text: '还没有可压缩的历史。' }
+        return { kind: 'success', text: `DSH · ${mode}：已压缩 ${result.shadowedSeqs.length} 条历史。`, sourceEventSeq: result.summarySeq }
+      }
+      const cwd = agent.session.header.cwd
+      const provider = this.providers.get(harness)
+      if (!cwd || !provider) return error('当前 Harness 或工作区不可用。')
+      return await agent.runMaintenance(async maintenance => {
+        const operation = AbortSignal.any([signal, maintenance])
+        operation.throwIfAborted()
+        if (mode === 'native') {
+          const binding = currentThread(await this.state.read(agent.session), harness, Number(agent.session.seq))
+          if (!binding || (nativeThread && binding.nativeSessionId !== nativeThread) || !provider.compactThread) {
+            return error('当前没有可原地压缩的线程。可用 /hcompact auto 安排换新。')
+          }
+          await this.withAccount(harness, () => provider.compactThread!(binding.nativeSessionId, cwd, operation))
+          return { kind: 'success' as const, text: `${harness} · 已在原线程完成压缩。` }
+        }
+        const next = await this.state.update(agent.session, current => {
+          operation.throwIfAborted()
+          if (current.selected.harness !== harness) throw new Error('Harness 已切换，请重新选择。')
+          const updatedAt = new Date().toISOString()
+          return mode === 'cancel' ? { ...clearCompaction(current), updatedAt }
+            : { ...current, updatedAt, pendingCompaction: { harness, mode } }
+        })
+        this.syncCommands(agent, next)
+        return { kind: 'success' as const, text: mode === 'cancel' ? '已取消待执行的压缩。'
+          : `${harness} · ${mode}：已安排压缩。下一条用户消息将通过交接开启新线程，原对话记录保留。` }
+      })
+    } catch (cause) {
+      return error(signal.aborted ? '已取消压缩。' : cause instanceof Error ? cause.message : String(cause))
+    }
   }
 
   /**
@@ -1007,6 +1125,7 @@ export class FederatedHarnessRuntime extends Service {
         agent.session.append('plan/mode', { active: target })
       }
     }
+    this.syncCommands(agent, selected)
     return selected
   }
 
@@ -1368,6 +1487,18 @@ export class FederatedHarnessRuntime extends Service {
       await syncAgentTeamMode(this.ctx as unknown as ServiceLookup, payload.agent, teamMode)
     }
     const harness = state.selected.harness
+    const incoming = payload.messages.find(message => message.source.kind === 'federated-command')
+    const command = incoming?.source.kind === 'federated-command' ? incoming.source : undefined
+    const coreEdit = this.ctx.get('messageEdit')?.pending(payload.agent.session) !== undefined
+    if (command) {
+      const bound = currentThread(state, command.harness, Number(payload.agent.session.seq))
+      const text = incoming ? userMessageText([incoming]) : ''
+      if (coreEdit || payload.messages.length !== 1 || bound?.nativeSessionId !== command.session
+        || !bound.commands?.some(row => row.name === command.name)
+        || !(text === `/${command.name}` || (text.startsWith(`/${command.name}`) && /\s/u.test(text[command.name.length + 1] ?? '')))) {
+        throw new Error('This native command no longer belongs to the active thread. Pick it again.')
+      }
+    }
     const permission = this.permission(payload.agent.session)
     // Older versions dropped lastRunHarness before the first native request,
     // even when that request overflowed. Only visible assistant output can
@@ -1414,6 +1545,10 @@ export class FederatedHarnessRuntime extends Service {
       || backgroundSource.harness !== harness
       || !this.providers.get(harness)?.hasContinuation?.(payload.agent.session.id, continuation))) {
       return { kind: 'reject' }
+    }
+    if (command && (!decision.messages.some(message => message.id === incoming?.id)
+      || decision.messages.some(message => message.source.kind === 'user') || continuation !== undefined)) {
+      throw new Error('Native commands must run separately from other inputs.')
     }
     if (payload.step === 1 && !usesWorkerEffort(payload.agent.session)) this.recordModelEffort(state.selected)
     // The native loop owns its steps and admitted input. An external leg's
@@ -1472,13 +1607,18 @@ export class FederatedHarnessRuntime extends Service {
       state = await this.state.dropBinding(payload.agent.session, harness)
       binding = undefined
     }
+    const rotate = state.pendingCompaction?.harness === harness && !coreEdit && continuation === undefined
+      && decision.messages.some(message => message.source.kind === 'user') ? state.pendingCompaction : undefined
+    if (rotate) {
+      if (provider.canRotate?.(payload.agent.session.id) === false) throw new Error('后台任务尚未结束。请等待，或用 /hcompact cancel 取消换新。')
+      binding = undefined
+    }
     const projectedItems = binding !== undefined && harness === 'codex'
       ? codexProjectedItemIds(payload.agent.session) : undefined
     // Native identity of the turn a DSH-owned edit rewrites, when the product
     // has an edit service that queued one: the plugin reads it off the binding
     // the rewritten turn left behind, and the product drops that turn before
     // the next request.
-    const coreEdit = this.ctx.get('messageEdit')?.pending(payload.agent.session) !== undefined
     const rewrite = coreEdit ? binding : undefined
     // A continue-in-place turn forwards the user's own message. A handoff is
     // needed when the route changed or the product has never seen this
@@ -1518,7 +1658,7 @@ export class FederatedHarnessRuntime extends Service {
     }
     const nextRevision = (): number => ++frameRevision
     const limits = this.resolveHandoffLimits()
-    const requestedMode = this.resolveHandoffMode()
+    const requestedMode = rotate?.mode ?? this.resolveHandoffMode()
     // Shared instructions precede this Harness's addition; native instructions
     // remain owned by its provider. DSH uses the registered prompt section.
     const turnSettings = readRemoteBridgeSettings(this.config.remoteSettingsPath)
@@ -1627,6 +1767,11 @@ export class FederatedHarnessRuntime extends Service {
     }
     // Codex replays its rollout at turn end. Claude's retained SDK connection
     // owns its projection because background agents can outlive this turn.
+    if (rotate) {
+      if (provider.canRotate?.(payload.agent.session.id) === false) throw new Error('后台任务尚未结束，暂不能换新。')
+      await provider.closeSession?.(payload.agent.session.id)
+      payload.signal.throwIfAborted()
+    }
     const codexSessionsRoot = this.config.codexSessionsRoot?.()
     const sidechainSink = harness === 'claude' ? undefined : new ExternalSubagentProjector(this.ctx, payload.agent, {
       harness,
@@ -1745,8 +1890,8 @@ export class FederatedHarnessRuntime extends Service {
       const planExitNote = sharedPlanExitNote(state.selected.mode, harness, toolTurn.lease)
       const handoffInstructions = handoff === undefined ? ''
         : handoffV2ContextPrompt(handoffDirectory, handoff.envelope, federatedMcp?.tools.includes(CONTEXT_TOOL) === true)
-      const turnInstructions = imageNote + planExitNote
-      const prompt = (handoff?.prompt ?? userMessageText(modelMessages)) + turnInstructions
+      const turnInstructions = command ? '' : imageNote + planExitNote
+      const prompt = command && incoming ? userMessageText([incoming]) : (handoff?.prompt ?? userMessageText(modelMessages)) + turnInstructions
       // Only the instruction portions of the payload belong in diagnostics.
       const promptInstructions = [handoffInstructions, turnInstructions].filter(Boolean)
       const importHistory = harness === 'zcode' && binding === undefined && handoff !== undefined
@@ -1763,8 +1908,15 @@ export class FederatedHarnessRuntime extends Service {
           }],
         }
         : undefined
+      const agent = payload.agent
+      let advertised: { thread: string; rows: readonly NativeCommand[] } | undefined
       const result = await this.runProfileTurn(provider, {
-        agent: payload.agent,
+        agent,
+        ...(command && { nativeCommand: command.name }),
+        onCommands: (thread, rows) => {
+          advertised = { thread, rows }
+          void this.updateCommands(agent, harness, thread, rows).catch(error => this.ctx.logger.warn('Together: command refresh failed: %s', String(error)))
+        },
         ...this.outgoingTrace(payload.agent, payload.turn, harness, turnSettings.debugOutgoingInstructions),
         ...(promptInstructions.length === 0 ? {} : { promptInstructions }),
         dshSessionId: payload.agent.session.id,
@@ -1800,16 +1952,17 @@ export class FederatedHarnessRuntime extends Service {
         // off to a fresh one. The settled turn re-commits the full binding.
         persistBinding: async early => {
           nativeTaskSource = early.nativeSessionId
-          await this.state.bindAllocated(payload.agent.session, harness, early, handoff !== undefined)
+          if (!rotate) await this.state.bindAllocated(payload.agent.session, harness, early, handoff !== undefined)
         },
         onPromptAccepted: async accepted => {
           nativeTaskSource = accepted.nativeSessionId
           await this.state.bind(payload.agent.session, harness, {
             ...accepted,
             projectedEvents: Number(payload.agent.session.seq),
-          })
+          }, !!rotate)
         },
         onBinding: early => {
+          if (rotate) return
           nativeTaskSource = early.nativeSessionId
           void this.state.bind(payload.agent.session, harness, early).catch((error: unknown) => {
             this.ctx.logger.warn(
@@ -1892,10 +2045,12 @@ export class FederatedHarnessRuntime extends Service {
       projector.finish()
       // The log position is what a later rewind is measured against: a log
       // that sits below it no longer holds the turns this thread produced.
-      await this.state.bind(payload.agent.session, harness, {
+      const settled = await this.state.bind(payload.agent.session, harness, {
         ...result.binding,
+        ...(advertised?.thread === result.binding.nativeSessionId && { commands: advertised.rows }),
         projectedEvents: Number(payload.agent.session.seq),
-      })
+      }, !!rotate)
+      this.syncCommands(payload.agent, settled)
       payload.signal.throwIfAborted()
       for (const extension of [...this.extensionPrompts.values()]) {
         if (!extension.completed || this.extensionPrompts.get(extension.id) !== extension) continue
@@ -2738,7 +2893,7 @@ export class FederatedHarnessRuntime extends Service {
     target: HarnessId,
   ): { readonly harness: ExternalHarnessId; readonly provider: HarnessProvider; readonly binding: HarnessBinding } | undefined {
     const last = state.lastRunHarness
-    if (last === undefined || last === target) return undefined
+    if (last === undefined || (last === target && state.pendingCompaction?.harness !== target)) return undefined
     const binding = state.bindings[last]
     const provider = this.providers.get(last)
     if (binding === undefined || provider === undefined) return undefined

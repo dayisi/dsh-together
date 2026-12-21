@@ -1,3 +1,5 @@
+import type { NativeCommand } from './session-commands.ts'
+import type { HandoffMode } from './handoff-v2.ts'
 import type { NativeQuota } from './native-quota.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Branded } from '@deepseek-ai/dsh-brand'
@@ -11,6 +13,7 @@ export type HarnessContinuationId = Branded<'HarnessContinuationId'>
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
+    'federated-command': { readonly kind: 'federated-command'; readonly harness: ExternalHarnessId; readonly name: string; readonly session: string } & ContextFormed
     'federated-background': {
       readonly kind: 'federated-background'
       readonly harness: HarnessId
@@ -49,6 +52,8 @@ export interface HarnessSelection {
 
 /** Native session identity retained for one external Harness. */
 export interface HarnessBinding {
+  /** Replaced by the latest catalog from this native session. */
+  readonly commands?: readonly NativeCommand[]
   readonly nativeSessionId: string
   readonly cursor: number
   /** Native turn the last DSH turn produced; an edit reverts from here. */
@@ -89,6 +94,8 @@ export interface FederatedSessionState {
    * Harness clears it without waiting for the whole turn to finish.
    */
   readonly handoffRequired?: boolean
+  /** One fresh external conversation, consumed on receipt, never by the summary turn. */
+  readonly pendingCompaction?: { readonly harness: ExternalHarnessId; readonly mode: HandoffMode }
   readonly updatedAt: string
 }
 
@@ -430,6 +437,10 @@ export interface RemoteMcpInjection {
 }
 
 export interface HarnessTurnRequest {
+  /** Exact slash command explicitly selected in the session's native directory. */
+  readonly nativeCommand?: string
+  /** Replace the command set for the native session owning this turn. */
+  readonly onCommands?: (session: string, rows: readonly NativeCommand[]) => void
   /** Member delegation policy; omission preserves the ordinary Harness behavior. */
   readonly allowSubagents?: boolean
   readonly agent: Agent
@@ -593,6 +604,10 @@ export interface HarnessRuntimeDetails {
 
 /** Runtime adapter for one full Harness. */
 export interface HarnessProvider {
+  /** Compact a bound native thread in place, without a model prompt. */
+  compactThread?(thread: string, cwd: string, signal: AbortSignal): Promise<void>
+  /** Reject rotation while an attached runner still owns background output. */
+  canRotate?(session: SessionId): boolean
   /** Drain idle native connections and discard account-specific quota before a host switch. */
   prepareAccountSwitch?(): Promise<void>
   readonly info: HarnessProviderInfo

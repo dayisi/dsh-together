@@ -1,3 +1,4 @@
+import CommandRuntime from '@deepseek-ai/dsh-commands'
 import { testPreStep } from './tool-turn-fixture.ts'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8,7 +9,7 @@ import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
-import { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import type { HarnessProvider, HarnessTurnRequest } from '../src/contracts.ts'
 import { DEFAULT_HANDOFF_LIMITS, type HandoffEnvelope, type HandoffMode } from '../src/handoff-v2.ts'
@@ -72,6 +73,9 @@ async function fixture(mode: HandoffMode = 'summary', options: {
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(SessionStore)
+  ctx.on('session/flush', session => writeFile(join(root, 'flushed.json'), JSON.stringify(session.snapshotEvents())))
+  await ctx.plugin(CommandRuntime)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(TokenMeter)
   const llm = new LlmRuntime(ctx)
@@ -84,7 +88,7 @@ async function fixture(mode: HandoffMode = 'summary', options: {
     original = new BasicCompactionEngine(scope, {
       auto: options.auto ?? false, headroomTokens: 0, retainTokens: 0, maxTokens: 128,
     })
-  }, { inject: ['llm', 'tokenMeter'] }))
+  }, { inject: ['llm', 'tokenMeter', 'sessions'] }))
   const settingsPath = join(root, 'settings.json')
   const limits = { ...DEFAULT_HANDOFF_LIMITS, summaryBudgetTokens: 512, summaryTurnTimeoutMs: options.timeout ?? 2000 }
   await ctx.plugin((scope) => {
@@ -109,7 +113,7 @@ async function fixture(mode: HandoffMode = 'summary', options: {
     runTurn: run,
     async closeSession() { order.push('close') },
   })
-  const session = testSession(root, 'native-handoff-test')
+  const session = ctx.sessions.create(SessionId('native-handoff-test'), { meta: { cwd: root, delegationDepth: 0 } })
   const agent = testAgent(ctx, session)
   await ctx.federatedHarness.select(agent, 'claude', 'default')
   session.append('turn/start', { turn: 1 })
@@ -166,6 +170,28 @@ async function fixture(mode: HandoffMode = 'summary', options: {
 }
 
 describe('external-to-DSH handoff', () => {
+  it.each(['auto', 'summary'])('uses the stock compactor for /hcompact %s in DSH', async mode => {
+    const f = await fixture('summary', { header: true })
+    const result = await f.ctx.commands.execute(f.agent, `/hcompact ${mode}`, [], new AbortController().signal)
+    expect(result?.result, result?.result.text).toMatchObject({ kind: 'success', sourceEventSeq: expect.any(Number) })
+    expect(f.old.call).toHaveBeenCalledOnce()
+    expect(f.run).not.toHaveBeenCalled()
+    expect(reopen(f.session).snapshotEvents().filter(row => row.type === 'compaction/summary')).toHaveLength(1)
+  })
+
+  it.each(['notes', 'minimal'])('runs /hcompact %s in DSH without an auxiliary model turn', async mode => {
+    const f = await fixture()
+    const result = await f.ctx.commands.execute(f.agent, `/hcompact ${mode}`, [], new AbortController().signal)
+    expect(result?.result, result?.result.text).toMatchObject({ kind: 'success', sourceEventSeq: expect.any(Number) })
+    expect((await f.envelope()).handoff.mode).toBe(mode)
+    expect(f.run).not.toHaveBeenCalled()
+    expect(f.session.snapshotEvents().filter(row => row.type === 'turn/start')).toHaveLength(1)
+    expect(f.session.snapshotEvents().filter(row => row.type === 'compaction/summary')).toHaveLength(1)
+    const events = f.session.snapshotEvents()
+    expect(events.at(-1)?.type).toBe('command/done')
+    expect(JSON.parse(await readFile(join(f.root, 'flushed.json'), 'utf8'))).toEqual(events.slice(0, -1))
+  })
+
   it('bounds a headerless legacy tool history before downstream policy and the first native request', async () => {
     const f = await fixture()
     const before = f.session.deriveMessages()

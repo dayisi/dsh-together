@@ -491,7 +491,7 @@ export function createHandoffEnvelope(input: {
       ...(input.fellBackFrom === undefined ? {} : { fellBackFrom: input.fellBackFrom }),
       ...(input.fallbackReason === undefined || input.fallbackReason === '' ? {} : { fallbackReason: input.fallbackReason }),
     },
-    bindings: structuredClone(input.state.bindings),
+    bindings: Object.fromEntries(Object.entries(input.state.bindings).map(([id, { commands: _commands, ...binding }]) => [id, binding])),
     ...(input.strategy === 'minimal'
       ? { briefSource: 'none' as const }
       : {

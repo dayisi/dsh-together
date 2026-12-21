@@ -395,6 +395,10 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
     return [...this.sessions.values()].some(owned => owned.subagentProjection.isRunning(sessionId))
   }
 
+  canRotate(sessionId: HarnessTurnRequest['dshSessionId']): boolean {
+    return !this.sessions.get(String(sessionId))?.runner.blocksAccountSwitch
+  }
+
   async closeSession(sessionId: HarnessTurnRequest['dshSessionId']): Promise<void> {
     const key = String(sessionId)
     const owned = this.sessions.get(key)

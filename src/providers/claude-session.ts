@@ -1,3 +1,4 @@
+import { nativeCommands, type NativeCommand } from '../session-commands.ts'
 import { nativeHarnessError } from '../harness-errors.ts'
 import { randomUUID } from 'node:crypto'
 import type { Query, SDKResultMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
@@ -95,6 +96,9 @@ export class ClaudeQuerySession {
   private readonly initialCursor: number
   private lastFailure: ClaudeRunOutcome['failure']
   private lastBinding: HarnessBinding | undefined
+  private commands: NativeCommand[] | undefined
+  private terminal: readonly string[] = []
+  private commandsChanged: HarnessTurnRequest['onCommands']
 
   constructor(
     first: HarnessTurnRequest,
@@ -148,6 +152,10 @@ export class ClaudeQuerySession {
     request.signal.throwIfAborted()
     if (this.stopped) return Promise.reject(new Error('federated-harness: Claude session is closed'))
     if (this.active !== undefined) return Promise.reject(new Error('federated-harness: Claude session already has an active turn'))
+    if (request.nativeCommand && this.commands && !this.commands.some(row => row.name === request.nativeCommand)) {
+      return Promise.reject(new Error(`Claude Code no longer advertises /${request.nativeCommand}`))
+    }
+    this.commandsChanged = request.onCommands
     this.wakeEpoch += 1
     this.wakePending = false
     const wakeId = this.wakeId
@@ -211,6 +219,7 @@ export class ClaudeQuerySession {
     if (nativeSessionId === undefined) throw new Error('federated-harness: Claude Code did not report a native session id')
     return {
       nativeSessionId,
+      ...(this.commands && { commands: this.commands }),
       cursor: this.initialCursor + this.mapper.cursor,
       updatedAt: new Date().toISOString(),
       promptUuid: this.promptUuid,
@@ -218,6 +227,11 @@ export class ClaudeQuerySession {
       ...(this.mapper.chainUuid === undefined ? {} : { lastUuid: this.mapper.chainUuid }),
       ...(this.mapper.model === undefined ? {} : { model: this.mapper.model }),
     }
+  }
+
+  private replaceCommands(session: string, rows: unknown): void {
+    this.commands = nativeCommands(rows, this.terminal)
+    this.commandsChanged?.(session, this.commands)
   }
 
   private async read(): Promise<void> {
@@ -240,6 +254,17 @@ export class ClaudeQuerySession {
           this.awaitingResult ||= this.running
         }
         const events = this.mapper.accept(message)
+        if (message.type === 'system' && message.subtype === 'init') {
+          this.terminal = ['exit', 'quit', 'statusline', ...(message.terminal_slash_commands ?? [])]
+          this.replaceCommands(message.session_id, message.slash_commands)
+          const snapshot = this.commands
+          // The CLI's enriched directory is optional. Never hold up the stream or overwrite a newer push.
+          void this.query.supportedCommands?.().then(rows => {
+            if (!this.stopped && this.commands === snapshot) this.replaceCommands(message.session_id, rows)
+          }).catch(this.hooks.reportError)
+        } else if (message.type === 'system' && message.subtype === 'commands_changed') {
+          this.replaceCommands(message.session_id, message.commands)
+        }
         if (message.type !== 'result' && events.some(needsResult)) {
           this.running = true
           this.awaitingResult = true

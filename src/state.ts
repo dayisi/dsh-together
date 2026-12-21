@@ -1,3 +1,4 @@
+import { clearCompaction, isCompactMode, nativeCommands } from './session-commands.ts'
 import { EXTERNAL_HARNESS_IDS, isHarness, isExternalHarness } from './harness-ids.ts'
 import { randomUUID } from 'node:crypto'
 import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises'
@@ -82,6 +83,7 @@ function binding(value: unknown): HarnessBinding | undefined {
   if (input.projectedEvents !== undefined && !Number.isSafeInteger(input.projectedEvents)) return
   return {
     nativeSessionId: input.nativeSessionId,
+    ...(Array.isArray(input.commands) && { commands: nativeCommands(input.commands) }),
     cursor: input.cursor as number,
     updatedAt: input.updatedAt,
     ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
@@ -92,6 +94,11 @@ function binding(value: unknown): HarnessBinding | undefined {
     ...(input.transcriptPath === undefined ? {} : { transcriptPath: input.transcriptPath }),
     ...(input.projectedEvents === undefined ? {} : { projectedEvents: input.projectedEvents as number }),
   }
+}
+
+function withCommands(previous: HarnessBinding | undefined, next: HarnessBinding): HarnessBinding {
+  return previous?.nativeSessionId === next.nativeSessionId && previous.commands && !next.commands
+    ? { ...next, commands: previous.commands } : next
 }
 
 function optionalModel(value: unknown): string | undefined {
@@ -149,9 +156,19 @@ export function parseFederatedState(value: unknown, expectedSessionId: string): 
   if (input.handoffRequired !== undefined && typeof input.handoffRequired !== 'boolean') {
     throw new Error('federated-harness: state handoffRequired must be a boolean')
   }
+  const pending = input.pendingCompaction
+  let pendingCompaction: FederatedSessionState['pendingCompaction']
+  if (pending !== undefined) {
+    if (!pending || typeof pending !== 'object' || !('harness' in pending)
+      || !isExternalHarness(pending.harness) || pending.harness !== selected.harness || !('mode' in pending) || !isCompactMode(pending.mode)) {
+      throw new Error('federated-harness: invalid pending compaction')
+    }
+    pendingCompaction = { harness: pending.harness, mode: pending.mode }
+  }
   return {
     schema: 'dsh.federated.state.v1',
     dshSessionId: expectedSessionId,
+    ...(pendingCompaction && { pendingCompaction }),
     selected: {
       harness: selected.harness,
       mode: selected.mode,
@@ -447,7 +464,7 @@ export class FederatedStateStore {
     return this.update(session, current => {
       const routeChanged = current.selected.harness !== harness
       const next: FederatedSessionState = {
-        ...current,
+        ...(routeChanged ? clearCompaction(current) : current),
         selected: {
           harness,
           mode,
@@ -517,7 +534,7 @@ export class FederatedStateStore {
   bindAllocated(session: Session, harness: ExternalHarnessId, value: HarnessBinding, pendingHandoff: boolean): Promise<FederatedSessionState> {
     return this.update(session, current => ({
       ...current,
-      bindings: { ...current.bindings, [harness]: value },
+      bindings: { ...current.bindings, [harness]: withCommands(current.bindings[harness], value) },
       ...(pendingHandoff ? { handoffRequired: true } : {}),
       updatedAt: new Date().toISOString(),
     }))
@@ -528,13 +545,14 @@ export class FederatedStateStore {
     session: Session,
     harness: ExternalHarnessId,
     value: HarnessBinding,
+    rotated = false,
   ): Promise<FederatedSessionState> {
     return this.update(session, current => ({
-      ...current,
+      ...(rotated && current.pendingCompaction?.harness === harness ? clearCompaction(current) : current),
       selected: current.selected.harness === harness
         ? { ...current.selected, previousHarness: harness }
         : current.selected,
-      bindings: { ...current.bindings, [harness]: value },
+      bindings: { ...current.bindings, [harness]: withCommands(current.bindings[harness], value) },
       lastRunHarness: harness,
       handoffRequired: current.selected.harness !== harness,
       updatedAt: new Date().toISOString(),

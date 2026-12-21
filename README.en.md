@@ -268,6 +268,12 @@ Go to **Settings → Agent Engine → General → Setup guide → Quick setup** 
 ### 3. Switch Mid-Conversation
 Start any conversation as usual. Whenever you want another engine, open the model picker (or type `/harness`), pick your target agent & model, and send your next message in the **same thread**.
 
+**Manual compaction.** In an idle conversation, choose `/hcompact` from the slash menu and search for a mode, or submit `/hcompact notes` directly. In DSH, `auto` and `summary` run native summarization immediately. `notes` and `minimal` use notes with excerpts and a minimal handoff respectively, without a summary model. The stock `/compact` command is unchanged.
+
+External engines start a fresh thread **on your next message** without deleting the DSH conversation. `auto` prefers recent notes, `summary` asks the previous thread to summarize, `notes` uses notes and excerpts, and `minimal` carries only essential handoff details. Use `/hcompact status` to check a pending request or `/hcompact cancel` to cancel it. For an active Codex thread, `/codex-compact` or `/hcompact native` requests immediate in-place compaction.
+
+**Engine commands.** Once Claude Code or an ACP thread advertises a command directory, type `/` to complete a name. For example, `/repo:review` appears as `/claude-repo-review`. Select it, fill in the arguments and submit. The menu follows the active thread and omits terminal-only, unadvertised and conflicting names.
+
 ---
 
 ## Integration & Responsibility Notice

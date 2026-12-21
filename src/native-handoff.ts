@@ -5,6 +5,7 @@
  * @module dsh-federated-harness/native-handoff
  */
 
+import type { CommandId } from '@deepseek-ai/dsh-commands'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
@@ -76,6 +77,17 @@ export class NativeHandoffCompaction extends BasicCompactionEngine {
       throw new Error(`Together: cannot hand off to ${provider}/${model}: the current input, system prompt, tools and output reserve leave no room in its context window. Shorten the input or select a larger-context model.`)
     }
     return budget
+  }
+
+  /** Use DSH's idle maintenance transaction for an explicit notes or minimal checkpoint. */
+  async manual(agent: Agent, budget: number, prepare: PrepareEnvelope, signal: AbortSignal, command: CommandId) {
+    if (this.pending.has(agent)) throw new Error('A handoff is already running')
+    this.pending.set(agent, { prepare, budget })
+    try {
+      return await this.compactNow(agent, signal, command)
+    } finally {
+      this.pending.delete(agent)
+    }
   }
 
   /**

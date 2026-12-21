@@ -278,6 +278,31 @@ describe('Kimi Code ACP', () => {
 })
 
 describe('managed ACP provider', () => {
+  it('captures discovery before session/new settles and keeps the native command first on resume', async () => {
+    const row = { name: 'check', description: 'Check a file', input: { hint: '<file>' } }
+    const create = (availableCommands: object[]) => fixture((frame, send) => {
+      if (frame.method === 'initialize') send({ id: frame.id!, result: initialize })
+      if (frame.method === 'session/new' || frame.method === 'session/load') {
+        update(send, 'available_commands_update', { availableCommands })
+        send({ method: 'session/update', params: { sessionId: 'unrelated', update: { sessionUpdate: 'available_commands_update', availableCommands: [] } } })
+        send({ id: frame.id!, result: newSession })
+      }
+      if (frame.method === 'session/prompt') send({ id: frame.id!, result: { stopReason: 'end_turn' } })
+    }, GROK_ACP)
+    const first = create([row]), resumed = create([row]), stale = create([])
+    try {
+      const { binding } = await first.provider.runTurn(first.request)
+      expect(binding.commands).toEqual([{ name: 'check', description: 'Check a file', hint: '<file>' }])
+      const command = { binding, prompt: '/check a b', nativeCommand: 'check', unifiedPrompt: 'Keep the rules.' }
+      await resumed.provider.runTurn({ ...resumed.request, ...command })
+      expect(resumed.sent.find(frame => frame.method === 'session/prompt')?.params).toMatchObject({
+        prompt: [{ type: 'text', text: '/check a b' }, { type: 'text', text: 'Keep the rules.' }],
+      })
+      await expect(stale.provider.runTurn({ ...stale.request, ...command })).rejects.toThrow('no longer advertises')
+      expect(stale.sent.some(frame => frame.method === 'session/prompt')).toBe(false)
+    } finally { await Promise.all([first, resumed, stale].map(f => f.provider.dispose())) }
+  })
+
   it('projects only supported ACP v1 plan snapshots, including a clear', async () => {
     const f = fixture((frame, send) => {
       if (frame.method === 'initialize') send({ id: frame.id!, result: initialize })

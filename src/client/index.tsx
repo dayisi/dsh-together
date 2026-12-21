@@ -1,3 +1,4 @@
+import { installCompactPicker } from './compact-command.ts'
 import { listExtensions } from './extension-manager.ts'
 import { createExtensionSettingsSource, TOGETHER_EXTENSION_SETTINGS_SLOT } from './extension-settings-contract.ts'
 import type { NativeQuota } from '../native-quota.ts'
@@ -146,6 +147,7 @@ export function apply(ctx: ClientContext): void {
   // its own mark on the one row it owns.
   ctx.effect(() => watchSettingsNav(), 'federated-harness: settings nav mark')
   const sessions = ctx.sessions as unknown as ISessions
+  ctx.inject(['commandUi', 'locale'], scope => installCompactPicker(scope, sessions, scope.locale.bind(NS)))
   // The notes panel resolves its project scope from this list, so one workspace
   // never reads another's notes when the host cannot see a live session.
   bindSessionCwd(sessions as unknown as SessionCwdSource)
