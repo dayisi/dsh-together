@@ -1,6 +1,7 @@
 import { SIDE_TOOL, sideContext, sidePrompt, sideToolEnabled } from './side-chat.ts'
 import { SharedToolEventMapper, SharedToolReceipts, recordSharedToolResult } from './shared-tool-results.ts'
 import { PersistedNativeTasks } from './native-task-state.ts'
+import { usesWorkerEffort } from './pulse/worker-effort.ts'
 import { createLlmError, federatedError } from './harness-errors.ts'
 import { harnessAvailable, modelAvailable } from './selection-availability.ts'
 import { EXTERNAL_HARNESS_IDS, HARNESS_IDS, isHarness } from './harness-ids.ts'
@@ -887,6 +888,11 @@ export class FederatedHarnessRuntime extends Service {
     return this.providers.get(id)
   }
 
+  /** Read the live routing choice without changing plan mode or user settings. */
+  async sessionSelection(agent: Agent): Promise<HarnessSelection> {
+    return (await this.state.read(agent.session)).selected
+  }
+
   /**
    * Select the backend used by the next turn.
    * @param agent Exact Session owner.
@@ -973,7 +979,7 @@ export class FederatedHarnessRuntime extends Service {
       && current.selected.effort === selectedEffort
       ? current
       : await this.state.select(agent.session, harness, selectedMode, selectedModel, selectedEffort)
-    if (effort !== undefined && selected.selected.harness !== 'dsh' && selected.selected.model !== undefined && selected.selected.effort !== undefined) {
+    if (effort !== undefined && !usesWorkerEffort(agent.session) && selected.selected.harness !== 'dsh' && selected.selected.model !== undefined && selected.selected.effort !== undefined) {
       this.recordModelEffort(selected.selected)
     }
     if (agent.status === 'idle' && current.selected.harness !== 'dsh'
@@ -1409,7 +1415,7 @@ export class FederatedHarnessRuntime extends Service {
       || !this.providers.get(harness)?.hasContinuation?.(payload.agent.session.id, continuation))) {
       return { kind: 'reject' }
     }
-    if (payload.step === 1) this.recordModelEffort(state.selected)
+    if (payload.step === 1 && !usesWorkerEffort(payload.agent.session)) this.recordModelEffort(state.selected)
     // The native loop owns its steps and admitted input. An external leg's
     // oversized surface is replaced before returning, without synthetic steps.
     if (harness === 'dsh') {

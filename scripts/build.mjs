@@ -1,4 +1,5 @@
-import { rm, mkdir, readFile, copyFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { rm, mkdir, readFile, readdir, copyFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { basename, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,8 +7,17 @@ import { build } from 'esbuild'
 
 const root = new URL('../', import.meta.url)
 const lib = new URL('./lib/', root)
-const { name: packageName, version: packageVersion } = JSON.parse(await readFile(new URL('./package.json', root), 'utf8'))
-const versionDefine = { __TOGETHER_VERSION__: JSON.stringify(packageVersion) }
+const { name: packageName, version: packageVersion, dependencies } = JSON.parse(await readFile(new URL('./package.json', root), 'utf8'))
+// A linked plugin can hot-reload only its client without changing its package version.
+const pulseDir = new URL('./src/pulse/', root)
+const routerHash = createHash('sha256').update(await readFile(new URL('./src/index.ts', root)))
+for (const file of (await readdir(pulseDir)).filter(file => file.endsWith('.ts')).sort()) {
+  routerHash.update(file).update(await readFile(new URL(file, pulseDir)))
+}
+const versionDefine = {
+  __TOGETHER_VERSION__: JSON.stringify(packageVersion),
+  __PULSE_ROUTER_BUILD__: JSON.stringify(routerHash.digest('hex').slice(0, 16)),
+}
 
 await rm(lib, { recursive: true, force: true })
 await mkdir(new URL('./types/', lib), { recursive: true })
@@ -39,16 +49,149 @@ await build({
   platform: 'node',
   target: 'node22',
   sourcemap: true,
-  packages: 'external',
+  // Ship the cron parser, condition evaluator and the read-only IMAP adapter with the Host.
+  external: ['@deepseek-ai/*', ...Object.keys(dependencies)],
+  banner: { js: `import { createRequire as makeTogetherRequire } from 'node:module'; const require = makeTogetherRequire(import.meta.url);` },
   define: versionDefine,
 })
+
+/**
+ * Scope every local class selector in a `.module.css` file, including classes
+ * that only appear in comma-separated, compound, or pseudo-selector lists, and
+ * unwrap `:global(...)` selectors so host attribute/class hooks stay intact.
+ */
+function transformCssModule(source, scope) {
+  const classes = {}
+  const stack = []
+  let out = ''
+  let i = 0
+  let inAtPrelude = false
+  let atPrelude = ''
+  let bracketDepth = 0
+
+  while (i < source.length) {
+    const ch = source[i]
+
+    // Comments are copied verbatim everywhere.
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2)
+      const next = end === -1 ? source.length : end + 2
+      out += source.slice(i, next)
+      i = next
+      continue
+    }
+
+    // Quoted strings are copied verbatim everywhere.
+    if (ch === '"' || ch === '\'') {
+      let j = i + 1
+      while (j < source.length) {
+        if (source[j] === '\\') { j += 2; continue }
+        if (source[j] === ch) { j++; break }
+        j++
+      }
+      out += source.slice(i, j)
+      i = j
+      continue
+    }
+
+    const inSelector = stack.length === 0 || stack[stack.length - 1] === 'group'
+
+    if (!inSelector) {
+      if (ch === '{') stack.push('body')
+      else if (ch === '}') stack.pop()
+      out += ch
+      i++
+      continue
+    }
+
+    if (ch === '@') {
+      inAtPrelude = true
+      atPrelude = '@'
+      out += ch
+      i++
+      continue
+    }
+
+    if (inAtPrelude) {
+      if (ch === '{') {
+        const isGroup = /^@(?:media|container|supports|layer|scope|starting-style)\b/i.test(atPrelude)
+        stack.push(isGroup ? 'group' : 'body')
+        inAtPrelude = false
+        atPrelude = ''
+      } else if (ch === ';') {
+        inAtPrelude = false
+        atPrelude = ''
+      } else {
+        atPrelude += ch
+      }
+      out += ch
+      i++
+      continue
+    }
+
+    if (ch === '{') {
+      stack.push('body')
+      bracketDepth = 0
+      out += ch
+      i++
+      continue
+    }
+    if (ch === '}') {
+      stack.pop()
+      bracketDepth = 0
+      out += ch
+      i++
+      continue
+    }
+    if (ch === '[') { bracketDepth++; out += ch; i++; continue }
+    if (ch === ']') { bracketDepth = Math.max(0, bracketDepth - 1); out += ch; i++; continue }
+
+    if (bracketDepth === 0 && source.startsWith(':global(', i)) {
+      let j = i + ':global('.length
+      let depth = 1
+      while (j < source.length && depth > 0) {
+        const c = source[j]
+        if (c === '"' || c === '\'') {
+          j++
+          while (j < source.length) {
+            if (source[j] === '\\') { j += 2; continue }
+            if (source[j] === c) { j++; break }
+            j++
+          }
+          continue
+        }
+        if (c === '(') depth++
+        else if (c === ')') depth--
+        j++
+      }
+      out += source.slice(i + ':global('.length, depth === 0 ? j - 1 : j)
+      i = j
+      continue
+    }
+
+    if (bracketDepth === 0 && ch === '.') {
+      const match = /^[A-Za-z_][A-Za-z0-9_-]*/.exec(source.slice(i + 1))
+      if (match) {
+        const name = match[0]
+        const scoped = classes[name] ?? (classes[name] = `dsh-federated-${scope}-${name}`)
+        out += `.${scoped}`
+        i += 1 + name.length
+        continue
+      }
+    }
+
+    out += ch
+    i++
+  }
+
+  return { classes, rewritten: out }
+}
 
 const cssModules = {
   name: 'federated-css-modules',
   setup(build) {
     build.onLoad({ filter: /\.module\.css$/ }, async args => {
       const source = await readFile(args.path, 'utf8')
-      const names = [...source.matchAll(/\.([A-Za-z_][A-Za-z0-9_-]*)\s*\{/g)].map(match => match[1])
       // Scope every class by its own stylesheet: two plugin modules may both
       // declare `.row`, and a shared prefix would let the first injected rule
       // win for the other module's elements.
@@ -56,8 +199,7 @@ const cssModules = {
         .replace(/\.module\.css$/u, '')
         .replace(/[^A-Za-z0-9]+/gu, '')
       const scope = file === '' ? 'style' : file
-      const classes = Object.fromEntries(names.map(name => [name, `dsh-federated-${scope}-${name}`]))
-      const rewritten = source.replace(/\.([A-Za-z_][A-Za-z0-9_-]*)/g, (_, name) => `.${classes[name] ?? name}`)
+      const { classes, rewritten } = transformCssModule(source, scope)
       return {
         contents: `if (typeof document !== 'undefined') { const style = document.createElement('style'); style.dataset.pluginCss = ${JSON.stringify(`federated-harness/${scope}`)}; style.textContent = ${JSON.stringify(rewritten)}; document.head.appendChild(style); } export default ${JSON.stringify(classes)};`,
         loader: 'js',

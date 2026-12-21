@@ -102,6 +102,29 @@ describe('claudeModelsFromSupported', () => {
 describe('HarnessCatalog', () => {
   const profileRows: readonly HarnessModelInfo[] = [{ id: 'profile-model', name: 'Profile model' }]
 
+  it('isolates legacy snapshots and notifies Pulse only when active CLI rows change or are forgotten', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-pulse-catalog-'))
+    try {
+      const model = { id: 'gpt-5.6-luna', name: 'GPT' }
+      await new HarnessCatalog(directory).models('codex', async () => [model], [])
+      const catalog = new HarnessCatalog(directory, undefined, () => '/path-a')
+      expect(await catalog.restoreCached('codex')).toBeUndefined()
+      const changed = vi.fn()
+      const detach = catalog.onChange(changed)
+      const refresh = (name: string) => catalog.models('codex', async () => [{ ...model, name }], [], { refresh: true })
+      await refresh('GPT')
+      await refresh('GPT')
+      expect(changed).toHaveBeenCalledOnce()
+      await refresh('GPT Luna')
+      expect(changed).toHaveBeenCalledTimes(2)
+      await catalog.forget('codex')
+      expect(changed).toHaveBeenCalledTimes(3)
+      detach()
+      await refresh('GPT')
+      expect(changed).toHaveBeenCalledTimes(3)
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+
   it('probes once, serves the cache, and forces a new probe on refresh', async () => {
     const catalog = new HarnessCatalog()
     let probes = 0

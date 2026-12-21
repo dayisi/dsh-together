@@ -1088,3 +1088,19 @@
   min-width: 0;
   font-family: var(--dsh-font-mono, ui-monospace, SFMono-Regular, monospace);
 }
+
+.experiment {
+  margin-inline-start: 18px;
+}
+
+.experimentTag {
+  --gold: var(--dsw-alias-state-warn-primary, #ecad16);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--gold) 18%, transparent);
+  color: color-mix(in srgb, var(--gold) 62%, var(--dsw-alias-label-primary));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}

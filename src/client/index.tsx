@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 // Type-only: the process permission catalog Remote namespace and its forwarded
@@ -34,6 +35,9 @@ import { MEMBER_ACTIVITY_NODE, memberActivityDefinition, memberRouteDefinition }
 import { toolviewLookup, type OfficialToolCards, type ToolCardChatProps } from './OfficialToolCard.tsx'
 import type { MemberActivitySnapshot } from '../team-activity.ts'
 import { createElement } from 'react'
+import { watchOrbit } from './watchOrbit.ts'
+import { createPulseWorkspace, OrbitMark, PulsePanel } from './PulsePanel.tsx'
+import { createPulseGenuiBridge } from './pulse-genui.tsx'
 import { NotesPanel } from './NotesPanel.tsx'
 import { bindSessionCwd, type SessionCwdSource } from './sessionCwd.ts'
 import { AUTO_APPROVE_PRESET } from './AutoApproveGlyph.tsx'
@@ -109,6 +113,30 @@ function mountedModels(ctx: ClientContext): RemoteModelsHandle | undefined {
   const reflect = (ctx as unknown as { reflect?: { get(path: string): unknown } }).reflect
   const handle = reflect?.get(`remote.${REMOTE_NAMESPACE}`)
   return typeof handle === 'object' && handle !== null ? handle as RemoteModelsHandle : undefined
+}
+
+function installOrbit(ctx: ClientContext): void {
+  // Both the stock sidebar and the compact rail use this id to select the main view.
+  const pulseId = 'dsh-federated-harness:pulse'
+  const pulse = createPulseWorkspace()
+  const translate = ctx.locale.bind(NS)
+  const services: {
+    get(name: string): unknown
+    provide?(name: string, value: unknown): void
+    reflect?: { provide?(name: string, value: unknown): void }
+  } = ctx
+  const genuiBridge = createPulseGenuiBridge()
+  if (!services.get('genuiSidechat')) {
+    if (typeof services.provide === 'function') services.provide('genuiSidechat', genuiBridge.service)
+    else if (typeof services.reflect?.provide === 'function') services.reflect.provide('genuiSidechat', genuiBridge.service)
+  }
+  const open = (id: string) => (services.get('uiWorkspace') as { openSession(id: string): void }).openSession(id)
+  ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main', key: pulseId, locale: NS,
+  }, () => <PulsePanel t={translate} workspace={pulse} open={open} genui={genuiBridge} />)), 'Together Orbit: main view')
+  ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist', id: pulseId, order: 1, label: () => translate('pulse.title'), locale: NS,
+  }, OrbitMark)), 'Together Orbit: left navigation')
 }
 
 export function apply(ctx: ClientContext): void {
@@ -340,6 +368,8 @@ export function apply(ctx: ClientContext): void {
       <InstructionTraceRows sessionId={sessionId} turn={node.data.turn} live={node.data.live} load={load} t={t} />
     )))
   })
+  watchOrbit(ctx, installOrbit)
+
   // ---- Sidebar notes panel (session + project scopes) ----
   // Two-stage registration: the tab type goes into sidebarRightTabs first
   // (the seat declares the slot before it provides the service, so a

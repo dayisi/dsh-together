@@ -1,3 +1,4 @@
+import { withWorkerEffort } from '../src/pulse/worker-effort.ts'
 import { testPreStep, sharedToolEnvelope } from './tool-turn-fixture.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -472,6 +473,39 @@ describe('FederatedHarnessRuntime', () => {
     await expect(testPreStep(ctx, ctx, 'agent/pre-step', {
       agent, messages: [message], turn: 1, step: 1, signal: controller.signal,
     }, async () => ({ kind: 'enter', messages: [message] }))).rejects.toBe(cancellation)
+  })
+
+  it('keeps the Orbit worker effort out of chat memory on selection and on the first step', async () => {
+    const ctx = await mount()
+    const model = 'gpt-5.6-luna'
+    const path = join(lastMountRoot, 'settings.json')
+    const session = testSession(await workspace(), 'orbit-worker')
+    const agent = testAgent(ctx, session)
+    const runs: (string | undefined)[] = []
+    ctx.federatedHarness.register({
+      info: { ...info(), models: [{ id: model, name: model }] },
+      async runTurn(request) {
+        runs.push(request.effort)
+        request.emit({ type: 'assistant', id: 'worker-response', phase: 'final', content: [{ type: 'text', text: 'Done.' }] })
+        return { status: 'completed', binding: { nativeSessionId: 'worker-fixture', updatedAt: 'fixture' } }
+      },
+    })
+    const key = `codex/${model}`
+    await atomicWriteJson(path, { dshRemoteMode: 'native', modelEfforts: { [key]: 'low' } })
+    const saved = () => JSON.parse(readFileSync(path, 'utf8')).modelEfforts[key]
+    await withWorkerEffort(session, async () => {
+      await ctx.federatedHarness.select(agent, 'codex', 'default', model, false, 'high')
+      expect(saved()).toBe('low')
+      const messages = [input('worker prompt')]
+      session.append('turn/start', { turn: 1 })
+      await testPreStep(ctx, ctx, 'agent/pre-step', { agent, messages, turn: 1, step: 1, signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages }))
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    })
+    expect(runs).toEqual(['high'])
+    expect(saved()).toBe('low')
+    await ctx.federatedHarness.select(agent, 'codex', 'default', model, false, 'high')
+    expect(saved()).toBe('high')
   })
 
   it('validates a reasoning effort against the native catalog and stores the accepted pair', async () => {

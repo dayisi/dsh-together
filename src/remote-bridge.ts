@@ -1,3 +1,4 @@
+import { experiments, type ExperimentSettings } from './experiments.ts'
 import { appearanceSchema, type AppearanceSettings } from './appearance.ts'
 import { harnessAvailable, modelAvailable, parseModelAvailability, type ModelAvailability, type SelectionAvailability } from './selection-availability.ts'
 import { isHarness } from './harness-ids.ts'
@@ -63,7 +64,7 @@ export interface SeededSelection {
 }
 
 /** The stored settings shape; unknown fields survive a round-trip. */
-export interface RemoteBridgeSettings extends SystemPromptSettings, SelectionAvailability {
+export interface RemoteBridgeSettings extends SystemPromptSettings, SelectionAvailability, ExperimentSettings {
   /** Presentation preferences shared by all Harnesses. */
   readonly appearance?: AppearanceSettings
   /** New connections use these local paths unless the Host profile pins the runtime. */
@@ -122,6 +123,7 @@ export interface RemoteBridgeSettings extends SystemPromptSettings, SelectionAva
 }
 
 export const DEFAULT_REMOTE_BRIDGE_SETTINGS: RemoteBridgeSettings = {
+  ...experiments({}),
   dshRemoteMode: 'native',
   promptSettingsVersion: PROMPT_SETTINGS_VERSION,
   systemPromptAppend: { enabled: true, text: '' },
@@ -195,6 +197,7 @@ export function readRemoteBridgeSettings(path: string = remoteBridgeSettingsPath
   const rawLastPickerTab = (parsed as { lastPickerTab?: unknown }).lastPickerTab
   const parsedLastPickerTab = rawLastPickerTab === 'favorites' || rawLastPickerTab === 'harness' ? rawLastPickerTab : undefined
   return {
+    ...experiments(parsed),
     ...(appearance.success ? { appearance: appearance.data } : {}),
     ...(claudeRuntime.success ? { claudeRuntime: claudeRuntime.data } : {}),
     ...(Object.keys(runtimePaths).length === 0 ? {} : { runtimePaths }),

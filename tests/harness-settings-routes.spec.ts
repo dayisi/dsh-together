@@ -73,13 +73,22 @@ describe('Harness settings routes', () => {
   let host: WebHost
   let catalog: CatalogTools
   let dispose: readonly (() => void)[]
+  const history = vi.fn(async () => ({ items: [], coverage: { pending: 1, unavailable: 0, indexed: 0 } }))
   const cliPlan = vi.fn(async (): Promise<CliInstallPlan> => ({ kind: 'manual', reason: 'platform', url: 'https://cursor.com' }))
   const cliInstall = vi.fn(async (): Promise<CliInstallResult> => ({ status: 'ready', version: '1.2.3' }))
   const checkPluginUpdate = vi.fn<() => Promise<PluginRelease>>()
 
+  const modelsChanged = vi.fn()
+  const setOrbitEnabled = vi.fn(async (_enabled: boolean) => {})
+  let orbitLive: boolean
+  let lifetime: AbortController
   const refreshClaudeDiscovery = vi.fn(async () => {})
   const refreshRuntimeDiscovery = vi.fn(async (id: RuntimePathHarnessId) => readRemoteBridgeSettings().runtimePaths?.[id])
   beforeEach(async () => {
+    modelsChanged.mockClear()
+    lifetime = new AbortController()
+    orbitLive = true
+    setOrbitEnabled.mockReset().mockImplementation(async enabled => { orbitLive = enabled })
     refreshClaudeDiscovery.mockClear()
     refreshRuntimeDiscovery.mockClear()
     root = await mkdtemp(join(tmpdir(), 'fh-settings-routes-'))
@@ -94,7 +103,9 @@ describe('Harness settings routes', () => {
       autoApprovePresets: [], permissionDefaults: () => ({ sandbox: 'workspace-write', approval: 'ask' }),
       presets: () => undefined,
     })
-    dispose = registerControlRoutes(ctx, reviewer, { federatedRoot: join(root, 'federated-harness'), localHarnesses: async () => ['cursor'],
+    const engine = { modelsChanged, signal: lifetime.signal, view: () => ({}), subscribe: () => () => {},
+      request: () => ({ revision: 1 }), recall: { query: history }, routing: () => ({ candidates: [] }), history: () => ({ items: [] }) }
+    dispose = registerControlRoutes(ctx, reviewer, { setOrbitEnabled, pulse: () => orbitLive ? engine as never : undefined, federatedRoot: join(root, 'federated-harness'), localHarnesses: async () => ['cursor'],
       network: createDownloadNetwork(root, 1000),
       cliInstaller: { plan: cliPlan, install: cliInstall, pending: async () => null, progress: () => null },
       checkPluginUpdate,
@@ -120,6 +131,111 @@ describe('Harness settings routes', () => {
     }, peer)
     return { status, body: JSON.parse(text) }
   }
+
+  it('keeps Orbit off until the local opt-in and resets it when the parent closes', async () => {
+    orbitLive = false
+    const off = { expEnabled: false, expOrbitEnabled: false }
+    const get = async () => (await call(BRIDGE_SETTINGS_ROUTE, 'GET')).body
+    const save = (body: object) => call(BRIDGE_SETTINGS_ROUTE, 'POST', body, localBrowser, {})
+    const view = () => call('/api/federated-harness/pulse', 'POST', { op: 'view' }, localBrowser, {})
+    expect(await get()).toMatchObject({ settings: off, defaults: off })
+    expect((await view()).status).toBe(503)
+    expect((await save({ expOrbitEnabled: true })).status).toBe(400)
+    for (const body of [{ expEnabled: 'true' }, { expOrbitEnabled: 1 }, { expEnabled: null }]) {
+      expect((await save(body)).status).toBe(400)
+    }
+    expect(setOrbitEnabled).not.toHaveBeenCalled()
+    expect((await save({ expEnabled: true })).body).toMatchObject({ ...off, expEnabled: true })
+    expect((await view()).status).toBe(503)
+    expect((await save({ expOrbitEnabled: true })).body).toMatchObject({ expEnabled: true, expOrbitEnabled: true })
+    expect((await view()).status).toBe(200)
+    await call(BRIDGE_SETTINGS_ROUTE, 'POST', { debugOutgoingInstructions: true })
+    expect(readRemoteBridgeSettings()).toMatchObject({ expEnabled: true, expOrbitEnabled: true })
+    expect((await save({ expEnabled: false })).body).toMatchObject(off)
+    expect(JSON.parse(await readFile(remoteBridgeSettingsPath(), 'utf8'))).toMatchObject(off)
+    expect((await view()).status).toBe(503)
+    expect((await save({ expEnabled: true })).body).toMatchObject({ expOrbitEnabled: false, debugOutgoingInstructions: true })
+    expect(setOrbitEnabled.mock.calls).toEqual([[false], [true], [false], [false]])
+  })
+
+  it('requires a local admitted origin or authenticated Desktop marker to edit experiments', async () => {
+    new Connection(ctx)
+    const patch = { expEnabled: true }
+    const write = (source: Pick<RouteRequest, 'headers' | 'socket'>, peer?: unknown) => call(BRIDGE_SETTINGS_ROUTE, 'PUT', patch, source, peer)
+    expect((await write(localBrowser)).status).toBe(403)
+    expect((await write({ ...localBrowser, socket: { remoteAddress: '192.0.2.2' } }, {})).status).toBe(403)
+    expect((await write({ ...localBrowser, headers: { ...localBrowser.headers, origin: 'https://example.org' } }, {})).status).toBe(403)
+    expect(setOrbitEnabled).not.toHaveBeenCalled()
+    const desktop = { ...localBrowser, headers: { host: localBrowser.headers.host, 'content-type': 'application/json', [DESKTOP_RUNTIME_PATH_HEADER]: '1' } }
+    expect((await write(desktop)).status).toBe(403)
+    expect((await write(desktop, {})).status).toBe(200)
+  })
+
+  it('rolls back a failed activation without dropping unrelated settings', async () => {
+    writeRemoteBridgeSettings({ dshRemoteMode: 'native', expEnabled: true })
+    setOrbitEnabled.mockImplementationOnce(async () => {
+      writeRemoteBridgeSettings({ dshRemoteMode: 'mcp' })
+      throw new Error('cannot start')
+    })
+    const result = await call(BRIDGE_SETTINGS_ROUTE, 'POST', { expOrbitEnabled: true }, localBrowser, {})
+    expect(result.status).toBe(503)
+    expect(readRemoteBridgeSettings()).toMatchObject({ expEnabled: true, expOrbitEnabled: false, dshRemoteMode: 'mcp' })
+  })
+
+  it('closes open Orbit streams and rejects commands whose body arrives after shutdown', async () => {
+    const stream = host.routes.get('/api/federated-harness/pulse/stream')!
+    const write = vi.fn(() => true), end = vi.fn()
+    await stream.handler(request('GET', undefined, localBrowser), { writeHead: vi.fn(), write, end }, {})
+    expect(write).toHaveBeenCalledOnce()
+    const pending = call('/api/federated-harness/pulse', 'POST', { op: 'view' }, localBrowser, {})
+    lifetime.abort()
+    expect(end).toHaveBeenCalledOnce()
+    expect((await pending).status).toBe(503)
+  })
+
+  it('admits only local authenticated Pulse commands and rejects injected trigger messages', async () => {
+    const path = '/api/federated-harness/pulse'
+    new Connection(ctx)
+    const view = { op: 'view' }
+    expect((await call(path, 'POST', view, localBrowser)).status).toBe(403)
+    expect((await call(path, 'POST', view, { ...localBrowser, socket: { remoteAddress: '192.0.2.2' } }, {})).status).toBe(403)
+    expect((await call(path, 'POST', { ...view, source: 'user' }, localBrowser, {})).status).toBe(400)
+    expect((await call(path, 'POST', view, localBrowser, {})).status).toBe(200)
+  })
+
+  it('serves private recall pages only to admitted local peers, never as a view or a model mutation', async () => {
+    new Connection(ctx)
+    const path = '/api/federated-harness/pulse'
+    const search = { op: 'recall', action: 'search', query: '仿真' }
+    expect((await call(path, 'POST', search, localBrowser)).status).toBe(403)
+    expect((await call(path, 'POST', search, { ...localBrowser, socket: { remoteAddress: '192.0.2.1' } }, {})).status).toBe(403)
+    expect((await call(path, 'POST', { ...search, limit: 500 }, localBrowser, {})).status).toBe(400)
+    expect((await call(path, 'POST', { op: 'manage_focus', thread: 'T', action: 'remove' }, localBrowser, {})).status).toBe(400)
+    expect(history).not.toHaveBeenCalled()
+    const page = await call(path, 'POST', search, localBrowser, {})
+    expect(page.status).toBe(200)
+    expect(page.body).toMatchObject({ items: [], coverage: { pending: 1 } })
+    expect(page.body).not.toHaveProperty('revision')
+    history.mockRejectedValueOnce(new Error('private details'))
+    const failure = await call(path, 'POST', search, localBrowser, {})
+    expect(failure.status).toBe(409)
+    expect(JSON.stringify(failure.body)).not.toContain('private details')
+  })
+
+  it('keeps routing previews, task archives and output pages out of public views and rejects extra query fields', async () => {
+    new Connection(ctx)
+    const path = '/api/federated-harness/pulse'
+    expect((await call(path, 'POST', { op: 'routing', regenerate: true }, localBrowser, {})).status).toBe(400)
+    for (const body of [{ op: 'routing' }, { op: 'task_archive', group: 'project' },
+      { op: 'output_page', run: 'abd7d0d1-8d07-4a21-a5f3-f1043b2662a2' }]) {
+      expect((await call(path, 'POST', body, localBrowser)).status).toBe(403)
+      expect((await call(path, 'POST', body, { ...localBrowser, socket: { remoteAddress: '192.0.2.1' } }, {})).status).toBe(403)
+      expect((await call(path, 'POST', { ...body, path: '/private' }, localBrowser, {})).status).toBe(400)
+      const page = await call(path, 'POST', body, localBrowser, {})
+      expect(page.status).toBe(200)
+      expect(page.body).not.toHaveProperty('revision')
+    }
+  })
 
   it('serves the offline snapshot and rejects writes to the public model information route', async () => {
     const { status, body } = await call(MODEL_INSIGHTS_ROUTE, 'GET')
@@ -178,6 +294,7 @@ describe('Harness settings routes', () => {
     expect((await call(BRIDGE_SETTINGS_ROUTE, 'GET')).body.settings.detectedHarnesses).toEqual(['cursor'])
     const saved = await call(BRIDGE_SETTINGS_ROUTE, 'POST', { disabled: { cursor: true }, detectedHarnesses: ['grok'] })
     expect(saved.status).toBe(200)
+    expect(modelsChanged).toHaveBeenCalledOnce()
     expect(saved.body).toMatchObject({ detectedHarnesses: ['cursor'], disabled: { cursor: true } })
     const stored = JSON.parse(await readFile(remoteBridgeSettingsPath(), 'utf8'))
     expect(stored).not.toHaveProperty('detectedHarnesses')
@@ -345,6 +462,7 @@ describe('Harness settings routes', () => {
     expect((await save({ modelAvailability: { cursor: { common: false, second: false }, grok: { common: false } } })).status).toBe(200)
     expect((await save({ modelAvailability: { cursor: { common: true }, dsh: { common: false } } })).status).toBe(200)
     expect((await save({ modelAvailability: { grok: { common: 'true' } } })).status).toBe(400)
+    expect(modelsChanged).toHaveBeenCalledTimes(2)
     expect((await read()).body.settings.modelAvailability).toEqual({
       cursor: { common: true, second: false }, grok: { common: false }, dsh: { common: false },
     })

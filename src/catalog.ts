@@ -150,6 +150,26 @@ interface CatalogSlot {
 /** Keep the last successful native catalog per Harness and share concurrent probes for the same CLI. */
 export class HarnessCatalog {
   private readonly slots = new Map<ExternalHarnessId, CatalogSlot>()
+  private readonly listeners = new Set<() => void>()
+
+  /** @param listener Recheck available routes after a native catalog changes. @returns Subscription disposer. */
+  onChange(listener: () => void) {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private notify() {
+    for (const listener of [...this.listeners]) {
+      try { listener() } catch (error) { this.onCacheError?.(error) }
+    }
+  }
+
+  private publish(id: ExternalHarnessId, slot: CatalogSlot, entry: HarnessCatalogEntry) {
+    const before = slot.entry?.models
+    slot.entry = entry
+    if (this.slots.get(id) !== slot || !this.listeners.size) return
+    if (JSON.stringify(before) !== JSON.stringify(entry.models)) this.notify()
+  }
 
   /**
    * @param cacheDirectory - Plugin-owned directory for native catalog snapshots; omitted for memory-only caching.
@@ -179,6 +199,17 @@ export class HarnessCatalog {
     return this.slot(harness).entry
   }
 
+  /** Restore a persisted disk snapshot into memory without spawning a CLI probe. */
+  async restoreCached(harness: ExternalHarnessId): Promise<HarnessCatalogEntry | undefined> {
+    const slot = this.slot(harness)
+    if (slot.entry !== undefined) return slot.entry
+    if (slot.file !== undefined) {
+      slot.restoring ??= this.restore(slot, slot.file)
+      await slot.restoring
+    }
+    return this.slot(harness) === slot ? slot.entry : undefined
+  }
+
   /** Drop a previous account's disk and memory rows while native work is excluded. */
   async forget(harness: 'codex' | 'claude'): Promise<void> {
     const directory = this.cacheDirectory
@@ -190,7 +221,7 @@ export class HarnessCatalog {
       const owned = new RegExp(`^${harness}(?:-auto|-[a-f0-9]{64})?\\.json$`, 'u')
       await Promise.all(names.filter(name => owned.test(name)).map(name => rm(join(directory, name), { force: true })))
     }
-    this.slots.delete(harness)
+    if (this.slots.delete(harness)) this.notify()
   }
 
   /**
@@ -277,7 +308,7 @@ export class HarnessCatalog {
     } catch (error: unknown) {
       if (strict) throw error
       const entry: HarnessCatalogEntry = { models: fallback, source: 'profile', fetchedAt: new Date().toISOString() }
-      slot.entry = entry
+      this.publish(harness, slot, entry)
       slot.failed = true
       return entry
     }
@@ -294,7 +325,7 @@ export class HarnessCatalog {
         this.onCacheError?.(error)
       }
     }
-    slot.entry = entry
+    this.publish(harness, slot, entry)
     return entry
   }
 }

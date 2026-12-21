@@ -97,6 +97,26 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
 
 ## Highlights
 
+**Together Orbit (experimental) · One inbox. Separate tasks.** Orbit is off by default. In your local DSH, go to **Settings → Agent Engine → General**, turn on **Experimental features**, acknowledge the risks, then turn on **Orbit**. Turning either switch off stops scheduling, running work and triggers but keeps your history and settings. Turning experimental features back on does not start Orbit automatically.
+
+Select the tilted ring icon in the left sidebar to open Orbit. Try sending “Check test coverage” followed by “Once that passes review, list the improvements.” Every message has a processing record. The Router can reply directly, combine related instructions or create separate tasks for independent goals. In the **Tasks** tab, group by project or update date, search and filter by status. Select a task to discuss it or a linked session for the full result. [How it works and how to extend it](.agents/notes/implemented/architecture/2026-12-20-pulse-dispatch.md)
+
+**Triggers** shows the permanent chat source and recent events. Select **New trigger** to name an email, schedule or automation source and define what happens when it fires. Connect the mailbox first. Mail can only notify you or propose a task for your approval. A processed event means the Router made a decision, not that a task passed review.
+
+In **Routing**, choose the Router model separately from the Worker strategy. New threads default to **Balanced**. The Router matches tasks to duties by description. Add duties, inspect models, reorder or skip routes and set reasoning effort per duty. For example, choose low effort for **Routine work** and high effort for **Software development** on the same model. Only supported levels appear. These settings do not change regular chat preferences.
+
+On first dispatch and after catalog changes, Orbit fills in missing recommendations without delaying the task. **Re-evaluate** opens **Chat** with an editable prompt. Only sending it refreshes automatic priorities and reasoning effort for enabled duties. Manual settings stay intact. Canceling or sending restores your regular chat draft. Settings update only after every batch passes validation. If evaluation stops, Chat shows the reason. Choose **Edit request** to reopen the original prompt, then send it when ready.
+
+Preview the first choice for each duty under **Smart**, **Balanced** or **Efficient**. Create a named copy of Balanced or another strategy, then select **Use strategy** to apply it. You can disable built-in and custom strategies as long as one stays enabled.
+
+**Activity** opens over Chat from the top right. Adjust the thread limit in **Activity → Tasks**. It defaults to twice the number of available harnesses. The Router reviews worker results and can ask a different harness for a second opinion. Dependent tasks proceed only after acceptance.
+
+In **Threads → Chat history**, search by phrase, date, workspace, thread or role. Expand a match for context or follow up in its thread. Search covers only Orbit and its linked sessions. **Activity → Focus** brings together live threads, upcoming triggers, recent outputs and router recommendations. Follow up, pin or hide a thread there, or restore it in **Thread list**.
+
+Orbit follows new messages and remembers your place when you scroll up. Each live progress card scrolls independently and shows up to about four lines. Scroll up to pause following, then scroll to the bottom or select **↓ Latest progress** to resume. Expand for earlier output. After a run, expand the details on its reply to read the saved progress.
+
+If Orbit reports a version mismatch after an update, quit and reopen DSH. Check Threads before selecting **Retry** on a failed message. Refreshing the window alone does not reload the router.
+
 <table>
   <tr>
     <td width="50%" valign="top">

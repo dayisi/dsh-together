@@ -7,6 +7,7 @@ import { IconSlidersTwoOutlineRegular, SegmentedTabs, Switch } from '@deepseek-a
 import type { SegmentedTab } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { HarnessQuotaLoader } from './HarnessQuota.tsx'
+import { ExperimentalSettings } from './ExperimentalSettings.tsx'
 import { HarnessAppearancePanel } from './HarnessAppearancePanel.tsx'
 import { HarnessManagePanel, type HarnessModelLoader, type HarnessRuntimeLoader } from './HarnessManagePanel.tsx'
 import { SystemPromptsPanel } from './SystemPromptsPanel.tsx'
@@ -308,6 +309,7 @@ export function HarnessSettingsPage({
             <HarnessManagePanel t={t} model={model} active={active === 'general'} loadModels={loadModels}
               loadQuota={loadQuota} loadRuntime={loadRuntime} loadDshModels={loadDshModels} subscribeNativeCatalog={subscribeNativeCatalog}>
               <HarnessAppearancePanel t={t} model={model} />
+              <ExperimentalSettings t={t} model={model} />
               <div className={rows.row}>
                 <div className={rows.rowText}>
                   <span className={rows.rowTitle}>{t('settings.debug.title')}</span>

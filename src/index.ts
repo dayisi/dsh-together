@@ -53,8 +53,14 @@ import { FederatedHarnessRuntime } from './runtime.ts'
 import {
   AutoApproveReviewer, AutoApproveSettingsStore, autoApproveAuditPath, autoApproveAuditSink,
 } from './auto-approve.ts'
+import { orbitLifecycle } from './pulse/lifecycle.ts'
+import { createPulseHost } from './pulse/host.ts'
+import { PulseEngine, type PulseLimits } from './pulse/engine.ts'
+import { openPulseStore } from './pulse/store.ts'
+export type { PulseJob, PulseSignal, PulseTrigger, PulseWorker, PulseRegistry } from './pulse/extensions.ts'
+export type { PulseRoute } from './pulse/protocol.ts'
 import { registerControlRoutes } from './control-routes.ts'
-import { DEFAULT_MODEL_INSIGHTS_REFRESH_HOURS, MODEL_INSIGHTS_MIN_REFRESH_HOURS } from './model-insight-store.ts'
+import { createModelInsightStore, DEFAULT_MODEL_INSIGHTS_REFRESH_HOURS, MODEL_INSIGHTS_MIN_REFRESH_HOURS } from './model-insight-store.ts'
 import { DEFAULT_GATED_TOOL_PREFIXES, actionText, gatedTool, isEffectfulTool, isInheritedDefinition, requestReview, requiresHostToolReview } from './tool-gate.ts'
 import { scopeChainOf } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -223,6 +229,7 @@ export interface ZcodeConfig {
 
 /** Deployment configuration for Session routing and both product adapters. */
 export interface Config {
+  readonly pulse?: Partial<PulseLimits>
   /** Resolve canonical session mentions to ids and a retrieval hint instead of a snapshot. */
   readonly lightweightSessionReferences?: boolean
   /** Deployment limits for configured official member children. */
@@ -400,7 +407,14 @@ const zcodeSchema: z<ZcodeConfig> = z.object({
     .default(DEFAULT_DISPOSE_GRACE_MS),
 })
 
+const pulseDefaults: PulseLimits = { workers: 0, steps: 10, timeoutMs: 180000, batchMs: 150 }
 export const Config: z<Config> = z.object({
+  pulse: z.object({
+    workers: z.number().step(1).min(0).max(32).default(pulseDefaults.workers),
+    steps: z.number().step(1).min(1).max(32).default(pulseDefaults.steps),
+    timeoutMs: z.number().step(1).min(1000).max(MAX_TIMER_DELAY_MS).default(pulseDefaults.timeoutMs),
+    batchMs: z.number().step(1).min(0).max(5000).default(pulseDefaults.batchMs),
+  }),
   lightweightSessionReferences: z.boolean().default(true),
   team: z.object({
     maxDepth: z.number().step(1).min(1).max(16).default(DEFAULT_TEAM_LIMITS.maxDepth),
@@ -749,6 +763,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     catalog,
     collectDshSections: (agent, selections, harness, reserved) => promptSections.collectSelectedSectionsForHarness(agent, selections, harness, reserved),
   })
+  const modelInsights = createModelInsightStore({ root: notesRoot, refreshHours: resolved.modelInsightsRefreshHours,
+    fetch: network.fetcher, onError: error => ctx.logger.debug('Together model information update: %s', error) })
   let configuredMembers: ConfiguredMembers | undefined
   ctx.inject(['subagents', 'agents', 'sessions', 'tools', 'llm'], memberCtx => {
     memberCtx.effect(() => {
@@ -966,11 +982,27 @@ export function apply(ctx: Context, config: Config = {}): void {
   // plugin, so registering at apply time would find no registrar and leave the
   // settings panel without a backend.
   ctx.inject(['webServer'], (routeCtx) => {
+    const orbit = orbitLifecycle(routeCtx, scope => {
+      const { ext, port } = createPulseHost(scope, runtime, catalog, localHarnesses, notesRoot, quotaStore, modelInsights)
+      const store = openPulseStore(notesRoot)
+      try {
+        scope.provide('togetherPulse', ext.scopedRegistry(scope))
+        const engine = new PulseEngine(store, ext, port, { ...pulseDefaults, ...config.pulse })
+        scope.effect(() => () => engine.dispose(), 'Together Orbit: scheduler')
+        return engine
+      } catch (error) {
+        store.history.close()
+        throw error
+      }
+    })
+    if (readRemoteBridgeSettings().expOrbitEnabled) {
+      void orbit.setOrbitEnabled(true).catch(error => routeCtx.logger.warn('Together Orbit: cannot open local state: %s', error))
+    }
     const disposers = registerControlRoutes(routeCtx, autoApprove, {
-      federatedRoot: notesRoot, localHarnesses, canSetRuntimePath,
+      federatedRoot: notesRoot, localHarnesses, canSetRuntimePath, ...orbit,
       ...(claudeEnabled ? { refreshClaudeDiscovery: () => refreshDiscovery('claude') } : {}),
       refreshRuntimeDiscovery: refreshDiscovery,
-      modelInsightsRefreshHours: resolved.modelInsightsRefreshHours,
+      modelInsights,
       network,
       checkPluginUpdate: () => checkPluginUpdate(resolved.pluginUpdateTimeoutMs, network.fetcher),
       listPromptSections: async () => runtime.extensionPromptCatalog(await promptSections.listSections()),

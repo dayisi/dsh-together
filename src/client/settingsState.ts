@@ -6,6 +6,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { editsExperiments, experiments } from '../experiments.ts'
 import { mergeAppearance } from '../appearance.ts'
 import { mergeModelAvailability } from '../selection-availability.ts'
 import { BRIDGE_SETTINGS_ROUTE, DESKTOP_RUNTIME_PATH_HEADER, isDesktopRuntimeEditor } from '../invocations.ts'
@@ -84,19 +85,22 @@ function mergePatch(pending: SettingsPatch, next: SettingsPatch): SettingsPatch 
 /** Browser event carrying confirmed settings to an open composer menu. */
 export const HARNESS_SETTINGS_CHANGED = 'dsh-federated-harness:settings-changed'
 
+/** Other open settings windows receive just the two switches, never unrelated drafts or account settings. */
+export const EXPERIMENTS_REFRESHED = 'dsh-federated-harness:experiments-refreshed'
+
 class TeamConflict extends Error {}
 
 /**
  * Write one patch and return the document the server confirmed.
  * @param patch - fields to change.
- * @param signal - lifetime of the open settings page.
+ * @param signal - lifetime of the settings write.
  * @returns the stored document.
  */
 async function writeSettings(patch: SettingsPatch, signal: AbortSignal, expectedTeamRevision?: string): Promise<RemoteBridgeSettings & { teamRevision?: string }> {
   const response = await fetch(BRIDGE_SETTINGS_ROUTE, {
     method: 'POST',
     headers: { 'content-type': 'application/json',
-      ...((patch.runtimePaths !== undefined || patch.claudeRuntime !== undefined) && isDesktopRuntimeEditor(window.location) ? { [DESKTOP_RUNTIME_PATH_HEADER]: '1' } : {}),
+      ...((patch.runtimePaths !== undefined || patch.claudeRuntime !== undefined || editsExperiments(patch)) && isDesktopRuntimeEditor(window.location) ? { [DESKTOP_RUNTIME_PATH_HEADER]: '1' } : {}),
     },
     body: JSON.stringify(patch.team === undefined ? patch : { ...patch, expectedTeamRevision }),
     signal,
@@ -127,7 +131,13 @@ export function useHarnessSettings(): HarnessSettingsModel {
       return Promise.reject(new Error('settings page closed'))
     }
     try {
-      const { teamRevision: confirmed, team, ...rest } = await writeSettings(patch, controller.signal, teamRevision.current)
+      // Closing Settings must not strand a running scheduler behind a hidden sidebar entry.
+      const toggling = editsExperiments(patch)
+      const signal = toggling ? AbortSignal.timeout(30_000) : controller.signal
+      const { teamRevision: confirmed, team, ...rest } = await writeSettings(patch, signal, teamRevision.current)
+      if (toggling && controller.signal.aborted) {
+        window.dispatchEvent(new CustomEvent(HARNESS_SETTINGS_CHANGED, { detail: rest }))
+      }
       if (!controller.signal.aborted && (patch.runtimePaths || patch.claudeRuntime)) {
         const changed = Object.keys(patch.runtimePaths ?? {})
         if (patch.claudeRuntime) changed.push('claude')
@@ -166,6 +176,13 @@ export function useHarnessSettings(): HarnessSettingsModel {
   useEffect(() => {
     const controller = new AbortController()
     lifecycle.current = controller
+    let refreshed: ReturnType<typeof experiments> | undefined
+    const sync = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return
+      refreshed = experiments(event.detail)
+      setSettings(current => ({ ...current, ...refreshed }))
+    }
+    window.addEventListener(EXPERIMENTS_REFRESHED, sync)
     setLoading(true)
     setError(undefined)
     void (async () => {
@@ -175,7 +192,7 @@ export function useHarnessSettings(): HarnessSettingsModel {
         const body = await response.json() as { settings: RemoteBridgeSettings; teamRevision: string }
         if (controller.signal.aborted) return
         teamRevision.current = body.teamRevision
-        setSettings(body.settings)
+        setSettings({ ...body.settings, ...refreshed })
       } catch (failure: unknown) {
         // Aborted reads belong to the previous mount or retry, not this page.
         if (!controller.signal.aborted) setError('load')
@@ -183,7 +200,10 @@ export function useHarnessSettings(): HarnessSettingsModel {
         if (!controller.signal.aborted) setLoading(false)
       }
     })()
-    return () => { controller.abort() }
+    return () => {
+      controller.abort()
+      window.removeEventListener(EXPERIMENTS_REFRESHED, sync)
+    }
   }, [revision])
 
   const refreshDiscovery = useCallback(async () => {
