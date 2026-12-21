@@ -782,3 +782,21 @@
 @keyframes togetherPickerRefresh {
   to { transform: rotate(360deg); }
 }
+
+.automatic {
+  min-width: 0;
+  margin-right: auto;
+  padding: 3px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.automatic:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.automatic[aria-pressed=true] { color: var(--dsw-alias-state-business-primary); }

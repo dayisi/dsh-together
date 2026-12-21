@@ -1063,11 +1063,10 @@ const MessageRow = memo(function MessageRow({
               type="button"
               className={css.receiptChip}
               onClick={() => show(
-                op === 'remember' || op === 'update_model'
-                  ? 'notes'
-                  : op === 'stop' || op === 'steer' || op === 'manage_focus'
-                    ? 'threads'
-                    : 'watches',
+                op === 'write_config' || op === 'update_model'
+                  ? 'routes'
+                  : op === 'remember' ? 'notes'
+                    : op === 'stop' || op === 'steer' || op === 'manage_focus' ? 'threads' : 'watches',
               )}
             >
               <IconCheckOutlineRegular size={13} />

@@ -9,7 +9,7 @@ import type { RouterPort, RouterPrepareResult } from './engine.ts'
 import { dutiesFor, dutyRoute, localScore, meaning, type DispatchDuty } from './duties.ts'
 import { recommendedEffort } from './worker-effort.ts'
 import type { Duty, DutyOrder, Ledger, ProfileOrder, RouteCandidate, RoutingPage } from './protocol.ts'
-import { activeStrategy, routeKey, strategyList } from './route-policy.ts'
+import { activeStrategy, preferences, routeKey, strategyList } from './route-policy.ts'
 import type { PulseStore } from './store.ts'
 
 export interface PriorityCatalog { candidates: RouteCandidate[]; catalogDate: string }
@@ -205,6 +205,13 @@ function ordersFor(candidates: RouteCandidate[], state: Ledger, entry?: CacheEnt
   return { orders, duties }
 }
 
+function sortedCatalog(catalog: PriorityCatalog) {
+  const candidates = [...catalog.candidates].sort((a, b) => routeKey(a) < routeKey(b) ? -1 : routeKey(a) > routeKey(b) ? 1 : 0)
+  const key = digest(candidates.map(c => [routeKey(c), c.info?.resolvedModel,
+    ...(c.efforts?.length ? [c.efforts.map(e => e.id).sort(), c.defaultEffort] : [])]))
+  return { key, candidates }
+}
+
 type PriorityPage = Required<Pick<RoutingPage, 'orders' | 'duties' | 'snapshot' | 'initialization'>>
 
 /** One cancellable calibration per catalog. The first dispatch never waits for a second model or the network. */
@@ -265,13 +272,26 @@ export class PulsePriorities {
     return prepared.priorityCatalog!.candidates.length
   }
 
+  /** @param prepared This turn's model list. @returns A private draft projection unaffected by UI previews or later calibrations. */
+  editor(prepared: RouterPrepareResult) {
+    let catalog: ReturnType<typeof sortedCatalog> | undefined
+    return (draft: Ledger) => {
+      const { key, candidates } = catalog ??= sortedCatalog(prepared.priorityCatalog ?? { candidates: prepared.candidates ?? [], catalogDate: '' })
+      const entry = this.cache.get(key)
+      const rules = preferences(draft.config)
+      const rows: RouteCandidate[] = candidates.map(({ action: _action, ...row }) => {
+        const action = rules.get(routeKey(row))
+        return action ? { ...row, action } : row
+      })
+      return { snapshot: key, candidates: rows, duties: ordersFor(rows, draft, entry).duties }
+    }
+  }
+
   /** @param initialize Start missing calibrations only for dispatch or a catalog change.
    * @param prepared Catalog and resolved Router. @param evaluation Explicitly submitted chat request. @returns All visible priorities. */
   resolve(prepared: RouterPrepareResult, initialize = true, evaluation?: EvaluationRequest): PriorityPage | undefined {
     if (!prepared.priorityCatalog) return
-    const candidates = [...prepared.priorityCatalog.candidates].sort((a, b) => routeKey(a) < routeKey(b) ? -1 : routeKey(a) > routeKey(b) ? 1 : 0)
-    const key = digest(candidates.map(c => [routeKey(c), c.info?.resolvedModel,
-      ...(c.efforts?.length ? [c.efforts.map(e => e.id).sort(), c.defaultEffort] : [])]))
+    const { candidates, key } = sortedCatalog(prepared.priorityCatalog)
     const entry = this.cache.get(key)
     if (entry) {
       for (const [hash, rows] of Object.entries(entry.ratings)) if (rows.length !== candidates.length) delete entry.ratings[hash]

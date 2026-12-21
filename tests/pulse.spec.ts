@@ -7,6 +7,7 @@ import { createAssistantMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { PulseEngine, type RouterPort, type RouterTurnRequest } from '../src/pulse/engine.ts'
 import { PulseExtensions, type PulseJob, type PulseSignal } from '../src/pulse/extensions.ts'
 import { openPulseStore } from '../src/pulse/store.ts'
+import { windowMessages, packContext } from '../src/pulse/continuity.ts'
 import { buildRouterToolSchemas } from '../src/pulse/native-tools.ts'
 import { applyActions, extractPartialReply, looksLikeWorkerQuestion, parseDecision } from '../src/pulse/router.ts'
 import { isPulseTimeout, PULSE_ROUTER_BUILD, type PulseEntry } from '../src/pulse/protocol.ts'
@@ -413,7 +414,7 @@ it('routes harness worker questions back to the router before escalating to the 
   expect(looksLikeWorkerQuestion('已完成全部 21 项测试，无报错。')).toBe(false)
 })
 
-it('supports strategy modes, inspect, steer, research_model + update_model_info, and @ mention shortlist boosting', async () => {
+it('supports strategy modes, inspect, steer, blocked direct research, explicit metadata edits and @ mention shortlist boosting', async () => {
   const dir = root()
   const store = openPulseStore(dir)
   const ext = new PulseExtensions()
@@ -485,11 +486,11 @@ it('supports strategy modes, inspect, steer, research_model + update_model_info,
         strategy: string
         inbox: PulseEntry[]
         threads: { id: string; title: string; status: string }[]
-        results: Array<{ research_model?: string; inspect?: string; live?: { textTail?: string } }>
+        results: Array<{ error?: string; inspect?: string; live?: { textTail?: string } }>
       }
       const first = parsed.inbox[0]!
       if (first.text.includes('@codex/gpt-6.3-astra')) {
-        if (!parsed.results.some(r => r.research_model === 'gpt-6.3-astra')) {
+        if (!parsed.results.some(r => r.error?.includes('Dispatch a Worker'))) {
           return JSON.stringify({ done: false, actions: [{ op: 'research_model', model: 'gpt-6.3-astra' }] })
         }
         return plan(
@@ -524,7 +525,7 @@ it('supports strategy modes, inspect, steer, research_model + update_model_info,
   await vi.waitFor(() => expect(engine.view().threads[0]?.status).toBe('running'))
   expect(JSON.parse(inputs[0]!).strategy).toBe('smart')
   expect(JSON.parse(inputs[0]!).routes[0]?.model).toBe('gpt-6.3-astra')
-  expect(researchCalls).toEqual(['gpt-6.3-astra'])
+  expect(researchCalls).toEqual([])
   expect(savedOverrides).toHaveLength(1)
   expect(dispatches).toEqual(['codex'])
 
@@ -596,6 +597,8 @@ it('parses JSON wrapped in prose, supports external harness router config, injec
   await vi.waitFor(() => expect(engine.view().entries.some(e => e.text === 'Checked alpha brief')).toBe(true))
 
   expect(briefCalls).toEqual(['ws-a'])
+  expect(inferCalls[1]!.input).not.toContain('Alpha README details')
+  expect(inferCalls[1]!.input).not.toContain('Use vitest')
   expect(inferCalls[0]?.harness).toBe('codex')
   expect(inferCalls[0]?.model).toBe('gpt-6.3-astra')
   expect(inferCalls[0]?.effort).toBe('high')
@@ -750,7 +753,7 @@ it('uses native multi-turn tool calling for DSH Router, preserves turn memory, d
 
     // Duplicate project_brief on turn 2 was short-circuited without calling port.projectBrief twice
     expect(briefCalls).toEqual(['ws-wm'])
-    expect(fileReads).toEqual(['ws-wm:文献调研/13_world_model.md'])
+    expect(fileReads).toEqual([])
     expect(turnSnapshots.map(s => s.roles)).toEqual([
       ['user'],
       ['user', 'assistant', 'tool', 'tool', 'tool'],
@@ -931,7 +934,7 @@ it('retains more than 3 read results without amnesia in external fallback loop, 
             { op: 'find', query: 'alpha' },
             { op: 'models', query: 'inventory' },
             { op: 'project_brief', project: 'ws-a' },
-            { op: 'read_project_file', project: 'ws-a', path: 'LOG.md' },
+            { op: 'find', query: 'LOG' },
           ],
         })
       }
@@ -1078,7 +1081,7 @@ it('does not restart an unrelated in-flight turn when the user changes Focus', a
 it('limits recall to user reads and restricts suggestion tools to authorized sources', () => {
   const tools = (mode: 'user' | 'worker_ask' | 'notify', allowReads: boolean, workerFeedback = false) =>
     buildRouterToolSchemas({ mode, allowReads, workerFeedback }).map(t => t.name).filter(name => ['recall', 'manage_focus'].includes(name))
-  expect(tools('user', true)).toEqual(['recall', 'manage_focus'])
+  expect(tools('user', true).sort()).toEqual(['manage_focus', 'recall'])
   expect(tools('user', false)).toEqual(['manage_focus'])
   expect(tools('notify', true)).toEqual([])
   expect(tools('notify', true, true)).toEqual(['manage_focus'])
@@ -1127,4 +1130,76 @@ it('expires Router suggestions without clearing manual choices or invoking a mod
     expect(engine.view().focus).toEqual({ pins: ['T'], hidden: ['S'], suggestions: [] })
     expect(inputs).toEqual([])
   } finally { vi.useRealTimers() }
+})
+
+it('restores scoped decisions and notes across model switches without replaying earlier turns', async () => {
+  const { store, send, port, inputs, engine } = setup((_, step) => step === 2
+    ? plan({ op: 'remember', tags: ['test'], body: 'Prefer focused tests' }, reply('记好了')) : plan(reply('收到')))
+  send('以后默认先跑针对性测试')
+  await vi.waitFor(() => expect(store.state.notes).toHaveLength(1))
+  expect(JSON.parse(inputs[1]!).results[0].notice).toContain('remember')
+  store.commit(s => {
+    s.entries.unshift({ id: 'old', source: 'user', state: 'handled', text: 'EXPIRED', project: 'A', at: 0 })
+    for (let i = 0; i < 80; i++) s.entries.push({ id: `u${i}`, source: 'router', state: 'notice', text: 'x'.repeat(5000), project: 'A', at: i })
+    s.tasks = ['A', 'B'].map(project => ({ id: project, project, updated: 1, status: 'completed', reason: `accepted-${project}`, links: [] }))
+  })
+  port.prepare = async () => ({ harness: 'codex', provider: '', model: 'gpt-5.6-luna', routes: [route], hints: [{ i: 0, ...route }] })
+  engine.request({ op: 'configure', harness: 'codex', model: 'gpt-5.6-luna' })
+  send('继续')
+  await vi.waitFor(() => expect(inputs.length).toBe(3))
+  const next = JSON.parse(inputs[2]!)
+  expect(next.handoff).toMatchObject({ switched: true, previous: { harness: 'dsh' }, current: { harness: 'codex' }, accepted: [{ outcome: 'accepted-A' }] })
+  expect(next.recent).toHaveLength(8)
+  expect(next.notes[0].body).toBe('Prefer focused tests')
+  expect(inputs[2]).not.toMatch(/EXPIRED|accepted-B/u)
+  send('进展？')
+  await vi.waitFor(() => expect(inputs.length).toBe(4))
+  expect(JSON.parse(inputs[3]!).handoff.switched).toBe(false)
+  expect(inputs[3]!.length).toBeLessThan(10000)
+})
+
+it('fits an oversized directory and trims native context at whole tool rounds without losing pending input', () => {
+  const json = packContext({ projects: Array.from({ length: 120 }, (_, i) => ({ id: `p${i}`, name: 'repo', summary: 'x'.repeat(3000) })),
+    inbox: [{ id: 'open', text: 'retain' }], recent: [], routes: [], threads: [], notes: [] })
+  expect(JSON.parse(json).inbox[0].text).toBe('retain')
+  expect(json.length).toBeLessThan(60000)
+  const messages = [{ role: 'user' as const, content: [{ type: 'text' as const, text: json }] }, ...['x'.repeat(90000), 'recent'].flatMap((text, i) => {
+    const callId = ToolCallId(`call-${i}`)
+    return [createAssistantMessage({ content: [{ type: 'tool-call', id: callId, name: 'find', arguments: '{}' }] }),
+      { role: 'tool' as const, callId, content: [{ type: 'text' as const, text }], isError: false }]
+  })]
+  const oversized = messages.slice(0, 3)
+  expect(windowMessages(oversized, [])).toBe(true)
+  expect(oversized.map(m => m.role)).toEqual(['user', 'user'])
+  expect(JSON.stringify(oversized)).toContain('narrower data')
+  expect(windowMessages(messages, [{ op: 'stop', thread: 'T' }])).toBe(true)
+  expect(messages.map(m => m.role)).toEqual(['user', 'user', 'assistant', 'tool'])
+  expect(JSON.stringify(messages)).not.toContain('call-0')
+  expect(JSON.stringify(messages)).toContain('call-1')
+  expect(JSON.stringify(messages)).toContain('historyTrimmed')
+})
+
+it('starts immediately on a complete native dispatch, supersedes a redundant acknowledgment and tracks the thread', async () => {
+  const gate = Promise.withResolvers<void>()
+  const { send, port, engine } = setup(() => { throw new Error('unexpected fallback') }, async job => { job.take(); await gate.promise; return 'done' })
+  let calls = 0
+  port.inferTurn = async req => {
+    calls++
+    const id = JSON.parse(req.messages[0]!.content[0]!.text).inbox[0].id
+    expect(req.tools.map(t => t.name)).not.toContain('read_project_file')
+    expect(req.tools.map(t => t.name)).not.toContain('research_model')
+    expect(req.system).toContain('FIRST step')
+    return { text: '', message: createAssistantMessage({ content: [] }), toolCalls: [
+      { id: ToolCallId('ack'), name: 'answer_task', arguments: { id, text: '我去查看' } },
+      { id: ToolCallId('dispatch'), name: 'start_thread', arguments: { title: '调研需求', route: 0, ids: [id], plan: true } },
+    ] }
+  }
+  try {
+    send('调研需求')
+    await vi.waitFor(() => expect(engine.view().threads[0]?.status).toBe('running'))
+    expect(calls).toBe(1)
+    expect(engine.view().tasks).toHaveLength(1)
+    expect(engine.view().focus?.suggestions[0]?.thread).toBe(engine.view().threads[0]!.id)
+    expect(engine.view().entries.some(e => e.text === '我去查看')).toBe(false)
+  } finally { gate.resolve() }
 })

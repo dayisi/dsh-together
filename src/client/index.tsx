@@ -20,7 +20,8 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-permission-presets/client'
 import { HarnessBadge } from './HarnessBadge.tsx'
 import type { HarnessQuotaLoader } from './HarnessQuota.tsx'
-import { HarnessSelector } from './HarnessSelector.tsx'
+import { OrbitCatalog } from './PulseModelPicker.tsx'
+import { HarnessSelector, type PickerCatalog } from './HarnessSelector.tsx'
 import { createModelMenuOptionsHost } from './ModelMenuOptions.tsx'
 import { createNativeCatalogEvents, watchCatalogChanges } from './model-catalog-events.ts'
 import { isExternalHarness } from '../harness-ids.ts'
@@ -115,7 +116,7 @@ function mountedModels(ctx: ClientContext): RemoteModelsHandle | undefined {
   return typeof handle === 'object' && handle !== null ? handle as RemoteModelsHandle : undefined
 }
 
-function installOrbit(ctx: ClientContext): void {
+function installOrbit(ctx: ClientContext, catalog: PickerCatalog): void {
   // Both the stock sidebar and the compact rail use this id to select the main view.
   const pulseId = 'dsh-federated-harness:pulse'
   const pulse = createPulseWorkspace()
@@ -133,7 +134,7 @@ function installOrbit(ctx: ClientContext): void {
   const open = (id: string) => (services.get('uiWorkspace') as { openSession(id: string): void }).openSession(id)
   ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: pulseId, locale: NS,
-  }, () => <PulsePanel t={translate} workspace={pulse} open={open} genui={genuiBridge} />)), 'Together Orbit: main view')
+  }, () => <OrbitCatalog.Provider value={catalog}><PulsePanel t={translate} workspace={pulse} open={open} genui={genuiBridge} /></OrbitCatalog.Provider>)), 'Together Orbit: main view')
   ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: pulseId, order: 1, label: () => translate('pulse.title'), locale: NS,
   }, OrbitMark)), 'Together Orbit: left navigation')
@@ -368,7 +369,10 @@ export function apply(ctx: ClientContext): void {
       <InstructionTraceRows sessionId={sessionId} turn={node.data.turn} live={node.data.live} load={load} t={t} />
     )))
   })
-  watchOrbit(ctx, installOrbit)
+  watchOrbit(ctx, scope => installOrbit(scope, {
+    loadModels, loadQuota, peekModels: key => modelCache.get(key), subscribeNativeCatalog: nativeCatalogEvents.subscribe,
+    refreshDshModels: async () => (await fetchDshModelCatalog(ctx)).groups,
+  }))
 
   // ---- Sidebar notes panel (session + project scopes) ----
   // Two-stage registration: the tab type goes into sidebarRightTabs first

@@ -49,12 +49,14 @@ const processMeta = z.object({
 
 const discussion = z.object({ id: key, request: z.string().max(600), status: z.enum(['completed', 'dismissed']), outcome: z.string().max(500).optional() })
 const entry = z.object({
+  routedBy: z.object({ harness: key, provider: key.optional(), model: z.string().max(256), effort: key.optional() }).optional(),
   triggerId: key.optional(), triggerName: label.optional(), isolated: z.boolean().optional(), resume: key.optional(),
   mail: z.object({ from: z.string().max(512), subject: z.string().max(512) }).optional(),
   discussion: discussion.optional(), responseTo: key.optional(), failure: z.string().max(500).optional(),
   evaluation: z.enum(['zh', 'en']).optional(),
   id: key, source: key, automatic: z.boolean().optional(), targets: z.array(key).optional(), truncated: z.boolean().optional(),
-  receipts: z.array(z.enum(['remember', 'watch', 'unwatch', 'stop', 'steer', 'update_model', 'manage_focus'])).optional(),
+  receipts: z.array(z.enum(['remember', 'watch', 'unwatch', 'stop', 'steer', 'update_model', 'manage_focus',
+    'write_config', 'register_trigger', 'manage_trigger'])).optional(),
   text, at: revision, project: key.optional(), thread: key.optional(), task: key.optional(), taskIds: z.array(key).optional(),
   state: z.enum(['pending', 'handled', 'failed', 'notice', 'ignored']),
   process: processMeta.optional(),
@@ -134,7 +136,7 @@ export type DutyOrder = Omit<Duty, 'override'> & {
 }
 const dutyList = z.array(duty).min(1).max(maxDuties).refine(list => list.some(d => d.id === 'general' && !d.disabled)
   && new Set(list.map(d => d.id)).size === list.length)
-const editStrategy = z.discriminatedUnion('action', [
+export const strategyEdit = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('select'), id: profileId }),
   z.strictObject({ action: z.literal('enable'), id: profileId, enabled: z.boolean() }),
   z.strictObject({ action: z.literal('create'), id: z.uuid(), name: profileName, source: profileId.optional() }),
@@ -150,7 +152,7 @@ const editStrategy = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('removeDuty'), id: profileId, duty: z.uuid() }),
   z.strictObject({ action: z.literal('resetDuty'), id: profileId, duty: dutyId }),
 ])
-export type StrategyEdit = z.infer<typeof editStrategy>
+export type StrategyEdit = z.infer<typeof strategyEdit>
 export type ProfileOrder = z.infer<typeof profileOrder>
 export const routing = z.strictObject({ op: z.literal('routing') })
 export type RoutingRequest = z.infer<typeof routing>
@@ -330,7 +332,7 @@ export const command = z.discriminatedUnion('op', [
   createTrigger,
   z.strictObject({ op: z.literal('confirm_task'), id: z.uuid() }),
   z.strictObject({ op: z.literal('view') }),
-  z.strictObject({ op: z.literal('strategy'), edit: editStrategy, revision: revision.optional(), snapshot: key.optional() }),
+  z.strictObject({ op: z.literal('strategy'), edit: strategyEdit, revision: revision.optional(), snapshot: key.optional() }),
   z.strictObject({ op: z.literal('focus'), action: z.enum(['pin', 'unpin', 'hide', 'restore']), thread: key }),
   z.strictObject({ op: z.literal('send'), id: z.uuid(), task: key.optional(), project: key.optional(), thread: key.optional(), text }),
   z.strictObject({ op: z.literal('evaluate'), id: z.uuid(), replaces: key.optional(), evaluation: z.enum(['zh', 'en']), text }),
@@ -355,8 +357,35 @@ export const command = z.discriminatedUnion('op', [
 ])
 export type PulseCommand = z.infer<typeof command>
 
+// Config references are issued by read_config, never shared with dispatch indices or the next turn.
+const ref = z.string().regex(/^r[1-9]\d{0,5}$/u)
+const event = key.optional()
+const override = z.strictObject({ route: ref, effort: key.nullable().optional(), skip: z.boolean().optional() })
+  .refine(o => o.effort !== undefined || o.skip !== undefined, 'Specify effort or skip')
+const priorityPatch = z.strictObject({ profile: profileId, duties: z.array(dutyId).min(1).max(maxDuties),
+  order: z.array(ref).min(1).max(256).optional(), overrides: z.array(override).min(1).max(256).optional() })
+  .refine(p => p.order || p.overrides, 'Specify order or overrides')
+/** Native tool parameters and external JSON actions use the same allowlist, distinct from local UI commands. */
+export const controlInputs = {
+  read_config: z.strictObject({ section: z.enum(['overview', 'routes', 'triggers', 'plan']), profile: profileId.optional(),
+    duty: dutyId.optional(), offset: revision.optional(), query: z.string().trim().max(160).optional(), entry: key.optional() }),
+  write_config: z.strictObject({ event, workers: routerConfig.shape.workers, router: z.union([ref, z.literal('auto')]).optional(),
+    effort: key.nullable().optional(), priorities: z.array(priorityPatch).min(1).max(48).optional(),
+    preferences: z.array(z.strictObject({ route: ref, action: z.enum(['prefer', 'exclude', 'auto']) })).min(1).max(256).optional() }),
+  edit_strategy: z.strictObject({ event, action: z.enum(['select', 'enable', 'create', 'rename', 'remove', 'copy', 'addDuty',
+    'editDuty', 'enableDuty', 'removeDuty', 'resetDuty']), id: profileId.optional(), source: profileId.optional(),
+    duty: dutyId.optional(), name: profileName.optional(), description: description.optional(), enabled: z.boolean().optional() }),
+  register_trigger: createTrigger.omit({ op: true, id: true }).extend({ event, mode: createTrigger.shape.mode.optional() }),
+  manage_trigger: z.strictObject({ event, id: z.uuid(), action: z.enum(['pause', 'resume', 'remove']) }),
+}
+
 /** Pure reads can be repeated. Mutations commit together after the final inbox check. */
 export const action = z.discriminatedUnion('op', [
+  controlInputs.read_config.extend({ op: z.literal('read_config') }),
+  controlInputs.write_config.extend({ op: z.literal('write_config') }),
+  controlInputs.edit_strategy.extend({ op: z.literal('edit_strategy') }),
+  controlInputs.register_trigger.extend({ op: z.literal('register_trigger') }),
+  controlInputs.manage_trigger.extend({ op: z.literal('manage_trigger') }),
   recall, manageFocus,
   z.strictObject({ op: z.literal('find'), query: label }),
   z.strictObject({ op: z.literal('models'), duty: dutyId.optional(), query: z.string().trim().max(160).optional(), offset: revision.optional() }),
@@ -389,6 +418,7 @@ export const action = z.discriminatedUnion('op', [
 ])
 export const decision = z.strictObject({ actions: z.array(action).min(1).max(16), done: z.boolean(), handled: z.array(key).max(32).optional() })
 export type Action = z.infer<typeof action>
+export type ControlAction = Extract<Action, { op: Exclude<keyof typeof controlInputs, 'read_config'> }>
 
 /** A review is never a general routing turn. It has exactly one allowed decision. */
 const reviewFields = { id: key, reason: z.string().trim().min(1).max(500) }

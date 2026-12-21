@@ -10,7 +10,10 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { PulseExtensions, PulseSignal, PulseWorkerProgress } from './extensions.ts'
 import type { LocalModelOverride, LocalModelOverridePatch } from './model-overrides.ts'
+import { handoff, packContext, windowMessages } from './continuity.ts'
 import { buildRouterToolSchemas, compactRouteHint, nativeRouterPolicy } from './native-tools.ts'
+import { controlGuide, controlTools, externalControlGuide } from './control-tools.ts'
+import { mayConfigure, RouterControls } from './router-controls.ts'
 import {
   action as actionSchema,
   isPulseTimeout,
@@ -47,9 +50,9 @@ import {
   readIndex,
   stopThread,
 } from './router.ts'
-import { activeStrategy, routeKey } from './route-policy.ts'
+import { activeStrategy } from './route-policy.ts'
 import { dutyChoices, dutyDirectory, type DispatchDuty } from './duties.ts'
-import { editStrategy, selectStrategy } from './strategy-editor.ts'
+import { configure, editStrategy } from './strategy-editor.ts'
 import { prioritize, PulsePriorities, type PriorityCatalog } from './priorities.ts'
 import { bounded } from './bounded.ts'
 import { OUTPUT_PAGE } from './archive.ts'
@@ -57,7 +60,7 @@ import { changeFocus, focusSummary } from './focus.ts'
 import { PulseRecall, type PulseHistorySource } from './recall.ts'
 import type { PulseStore } from './store.ts'
 import { failThreadTasks, requestRecheck, returnTasks, settleQuestion, takeTasks, taskById, taskContext, transition } from './tasks.ts'
-import { addTrigger, approveGoal, type ConditionCache, dueTriggers, nextDue, eventInput, eventPolicy, settleEvent } from './triggers.ts'
+import { addTrigger, approveGoal, type ConditionCache, dueTriggers, changeTrigger, eventInput, eventPolicy, settleEvent } from './triggers.ts'
 import { createGoal, resumedGoal } from './event-goals.ts'
 import { Mailboxes, type MailCredentials } from './mailboxes.ts'
 import type { MailBinding } from './trigger-schema.ts'
@@ -184,7 +187,7 @@ function recentChat(state: Ledger, project: string | undefined, limit: number, c
       if ((e.project && e.project !== project) || (e.thread && !allowed.has(e.thread))) continue
       if (!e.project && !e.thread && !targets?.length) continue
     }
-    rows.push({ id: e.id, source: e.source, text: e.text.slice(0, chars), ...(targets?.length && { targets }) })
+    rows.push({ id: e.id, source: e.source, text: e.text.slice(0, chars), ...(e.text.length > chars && { truncated: true }), ...(targets?.length && { targets }) })
   }
   return rows.reverse()
 }
@@ -230,6 +233,7 @@ export class PulseEngine {
   private router = ''
   private epoch = 0
   private routingEpoch = 0
+  private catalogEpoch = 0
   private prioritiesUsed = false
   private readonly priorities: PulsePriorities
   private readonly conditions: ConditionCache = new Map()
@@ -276,6 +280,7 @@ export class PulseEngine {
 
   /** Recheck the enabled Worker list after provider, account or selection settings change. */
   modelsChanged() {
+    this.catalogEpoch++
     this.priorities.page = undefined
     this.triggerModelRefresh(true)
   }
@@ -522,6 +527,19 @@ export class PulseEngine {
     return this.request({ op: 'remove', id })
   }
 
+  private stopTrigger(id: string) {
+    this.conditions.delete(id)
+    this.mailboxes.cancel(id)
+    if (this.processing.some(item => this.store.state.entries.some(e => e.id === item && e.triggerId === id))) this.notification?.abort()
+  }
+
+  private routingChanged() {
+    this.routingEpoch++
+    this.priorities.page = undefined
+    this.error = ''
+    this.syncActiveRouterFromCatalog()
+  }
+
   request(c: PulseCommand): PulseView {
     this.lifetime.signal.throwIfAborted()
     if (c.op === 'view') return this.view()
@@ -535,55 +553,7 @@ export class PulseEngine {
         case 'create_trigger': addTrigger(s, c, this.port.projects(), Date.now()); break
         case 'strategy': editStrategy(s, c, this.priorities.page); break
         case 'focus': changeFocus(s, c); break
-        case 'configure': {
-          const next: PulseRouterConfig = { ...(s.config ?? {}) }
-          if (c.harness !== undefined) {
-            if (c.harness) {
-              next.harness = c.harness
-              if (c.harness !== 'dsh') delete next.provider
-            } else {
-              delete next.harness
-              delete next.provider
-              delete next.model
-            }
-          }
-          if (c.provider !== undefined) {
-            if (c.provider) next.provider = c.provider
-            else delete next.provider
-          }
-          if (c.model !== undefined) {
-            if (c.model) next.model = c.model
-            else delete next.model
-          }
-          const isExternal = Boolean(next.harness && next.harness !== 'dsh')
-          if (!isExternal && (!next.provider || !next.model)) {
-            delete next.provider
-            delete next.model
-            if (next.harness === 'dsh') delete next.harness
-          }
-          if (c.effort !== undefined) {
-            if (c.effort) next.effort = c.effort
-            else delete next.effort
-          }
-          if (c.mode !== undefined) {
-            selectStrategy(next, c.mode)
-            if (next.strategyRevision !== undefined) next.strategyRevision++
-          }
-          if (c.workers !== undefined) {
-            if (c.workers) next.workers = c.workers
-            else delete next.workers
-          }
-          if (c.preference) {
-            const rule = c.preference
-            const others = (next.preferences ?? []).filter(item => routeKey(item) !== routeKey(rule))
-            if (rule.action !== 'auto') others.push({ ...rule, action: rule.action })
-            if (others.length) next.preferences = others
-            else delete next.preferences
-          }
-          if (next.harness || next.provider || next.model || next.effort || next.mode || next.workers || next.preferences) s.config = next
-          else delete s.config
-          break
-        }
+        case 'configure': configure(s, c); break
         case 'stop': stopThread(s, c.id); break
         case 'recheck': requestRecheck(s, c.id, c.supplement); break
         case 'retry':
@@ -614,33 +584,7 @@ export class PulseEngine {
           break
         }
         case 'toggle':
-        case 'remove': {
-          const rule = s.rules.find(r => r.id === c.id)
-          if (!rule || c.id === 'user') throw new Error('Trigger changed')
-          if (c.op === 'remove' && rule.spec?.kind === 'mail' && (rule.bound || rule.health !== 'unbound')) throw new Error('Disconnect the mailbox first')
-          if (c.op === 'toggle' && c.enabled) {
-            if (rule.spec?.kind === 'mail' && (!rule.bound || rule.health === 'auth' || rule.health === 'cursor')) throw new Error('Bind the mailbox first')
-            if (rule.spec?.kind === 'timer') rule.due = nextDue(rule.spec, Date.now())
-            delete rule.health
-            rule.enabled = true
-          } else {
-            rule.enabled = false
-            if (rule.health === 'authorizing') rule.health = 'auth'
-            for (const task of s.tasks ?? []) if (task.triggerId === rule.id && task.confirmation && !task.links.length && task.status !== 'dismissed') {
-              if (c.op === 'remove') transition(task, 'dismissed')
-              else { task.confirmation = 'required'; transition(task, 'blocked', 'Awaiting user confirmation') }
-            }
-            if (c.op === 'remove') {
-              for (const e of s.entries) if (e.triggerId === rule.id && (e.state === 'pending' || e.state === 'failed')) {
-                e.state = 'ignored'
-                delete e.failure
-              }
-              s.rules.splice(s.rules.indexOf(rule), 1)
-              if (s.mailCursors) delete s.mailCursors[rule.id]
-            }
-          }
-          break
-        }
+        case 'remove': changeTrigger(s, c); break
         case 'edit':
         case 'forget': {
           const note = s.notes.find(n => n.id === c.id && n.revision === c.revision)
@@ -651,21 +595,14 @@ export class PulseEngine {
         }
       }
     })
-    if (c.op === 'remove' || (c.op === 'toggle' && !c.enabled)) {
-      this.conditions.delete(c.id)
-      this.mailboxes.cancel(c.id)
-      if (this.processing.some(id => this.store.state.entries.some(e => e.id === id && e.triggerId === c.id))) this.notification?.abort()
-    }
+    if (c.op === 'remove' || (c.op === 'toggle' && !c.enabled)) this.stopTrigger(c.id)
     if (c.op === 'focus') {
       this.emit(true)
       return this.view()
     }
     if (c.op === 'configure' || c.op === 'strategy') {
       if (c.op === 'configure' && c.workers !== undefined) this.pump()
-      this.routingEpoch++
-      this.priorities.page = undefined
-      this.error = ''
-      this.syncActiveRouterFromCatalog()
+      this.routingChanged()
       this.emit(true)
       return this.view()
     }
@@ -847,6 +784,7 @@ export class PulseEngine {
     const restarted = this.interrupted === batch[0]!.id
     this.interrupted = undefined
     const routingEpoch = this.routingEpoch
+    const catalogEpoch = this.catalogEpoch
     const superseded = (epoch: number) => {
       if (epoch !== this.epoch || routingEpoch !== this.routingEpoch) return true
       if (restarted) return false
@@ -956,7 +894,6 @@ export class PulseEngine {
         this.pump()
         return
       }
-      let researchCount = 0
       const seenReads = new Set<string>()
       let recallPages = 0
       const applyModelPatch = (a: Extract<Action, { op: 'update_model_info' }>) => {
@@ -1029,14 +966,35 @@ export class PulseEngine {
         return [...shortlist]
       }
 
+      const native = harness === 'dsh' && typeof this.port.inferTurn === 'function'
+      const recent = recentChat(this.store.state, event.project, 8, 500)
+      const identity = { harness, model, ...(provider && { provider }), ...(effort && { effort }) }
+      const continuity = mayConfigure(batch) ? handoff(this.store.state, batch, identity) : undefined
+      const controls = mayConfigure(batch) ? new RouterControls(this.priorities.editor(snapshot), snapshot, event.project, recent.map(e => e.id)) : undefined
+      const clock = controls ? { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, now: new Date().toISOString() } : undefined
+      let stagedConfig: Ledger | undefined
+      let draftVersion = 0
       const executeReadAction = async (
-        op: 'recall' | 'find' | 'models' | 'inspect' | 'project_brief' | 'read_project_file' | 'research_model' | 'update_model_info',
+        op: 'read_config' | 'recall' | 'find' | 'models' | 'inspect' | 'project_brief' | 'read_project_file' | 'research_model',
         args: Readonly<Record<string, unknown>>,
         project: string | undefined,
         projects: readonly Project[],
       ): Promise<{ result: object; duplicate?: boolean; isError?: boolean }> => {
         phase = 'tool'
         signal.throwIfAborted()
+        if (op === 'read_config') {
+          const parsed = actionSchema.safeParse({ ...args, op })
+          if (!controls || !parsed.success || parsed.data.op !== op) return { isError: true, result: { error: 'Invalid or unauthorized configuration lookup' } }
+          const key = `${draftVersion}:${JSON.stringify(parsed.data)}`
+          if (seenReads.has(key)) return { duplicate: true, result: { alreadyFetched: true, tool: op } }
+          try {
+            const result = { tool: op, staged: !!stagedConfig, ...controls.read(stagedConfig ?? this.store.state, parsed.data) }
+            seenReads.add(key)
+            this.store.record({ trace, step: this.step, result })
+            this.liveRouter?.steps.push({ id: randomUUID(), kind: 'tool', label: op, detail: parsed.data.section, state: 'done', at: Date.now() })
+            return { result }
+          } catch (error) { return { isError: true, result: { tool: op, error: describe(error) } } }
+        }
         if (op === 'recall') {
           const parsed = recall.safeParse({ ...args, op })
           if (!parsed.success || batch.some(e => e.source !== 'user')) return { isError: true, result: { error: 'Invalid or unauthorized recall request' } }
@@ -1157,94 +1115,22 @@ export class PulseEngine {
             at: Date.now(),
           })
           this.emit(true)
-          const brief = this.port.projectBrief
+          const info = this.port.projectBrief
             ? await bounded(this.port.projectBrief(targetProject), signal)
             : targetProject
+          const stack = 'stack' in info && Array.isArray(info.stack)
+            ? info.stack.filter((v): v is string => typeof v === 'string').slice(0, 3).map(v => v.slice(0, 60)) : []
+          const brief = { id: targetProject.id, name: targetProject.name, stack,
+            ...('summary' in info && typeof info.summary === 'string' && { summary: info.summary.slice(0, 160) }),
+            ...('branch' in info && typeof info.branch === 'string' && { branch: info.branch.slice(0, 80) }) }
           const st = this.liveRouter?.steps.find(item => item.id === stepId)
           if (st) {
-            const stack = Array.isArray((brief as { stack?: unknown }).stack)
-              ? ((brief as { stack: string[] }).stack).slice(0, 3).join(', ')
-              : ''
             st.state = 'done'
-            if (stack) st.detail = stack
+            if (stack.length) st.detail = stack.join(', ')
           }
           return { result: { project_brief: brief } }
         }
-        if (op === 'read_project_file') {
-          const projKey = typeof args.project === 'string' ? args.project.trim() : ''
-          const relPath = typeof args.path === 'string' ? args.path.trim() : ''
-          const targetProject = resolveProjectMatch(projects, projKey)
-          if (!targetProject) return { isError: true, result: { read_project_file: projKey, path: relPath, error: 'Unknown workspace project' } }
-          if (!relPath) return { isError: true, result: { read_project_file: targetProject.id, error: 'Missing relative path' } }
-          const key = `read_project_file:${targetProject.id}:${relPath}`
-          if (seenReads.has(key)) {
-            return { duplicate: true, result: { alreadyFetched: true, tool: 'read_project_file', project: targetProject.id, path: relPath, hint: 'File already read above.' } }
-          }
-          seenReads.add(key)
-          const stepId = randomUUID()
-          this.liveRouter?.steps.push({
-            id: stepId,
-            kind: 'project',
-            label: `${targetProject.name}/${relPath}`,
-            state: 'running',
-            at: Date.now(),
-          })
-          this.emit(true)
-          const content = this.port.readProjectFile
-            ? await bounded(this.port.readProjectFile(targetProject, relPath), signal)
-            : { error: 'File reading unavailable' }
-          const hasError = Boolean((content as { error?: unknown }).error) || (content as { ok?: boolean }).ok === false
-          const st = this.liveRouter?.steps.find(item => item.id === stepId)
-          if (st) st.state = hasError ? 'error' : 'done'
-          return {
-            isError: hasError,
-            result: { read_project_file: { project: targetProject.id, ...content } },
-          }
-        }
-        if (op === 'research_model') {
-          const targetModel = typeof args.model === 'string' ? args.model.trim() : ''
-          const query = typeof args.query === 'string' ? args.query.trim() : undefined
-          const key = `research_model:${targetModel.toLowerCase()}:${(query ?? '').toLowerCase()}`
-          if (seenReads.has(key)) {
-            return { duplicate: true, result: { alreadyFetched: true, research_model: targetModel, hint: 'Already researched above.' } }
-          }
-          if (researchCount >= 2) {
-            return { result: { research_model: targetModel, available: false, reason: 'Per-turn web research limit (2) reached' } }
-          }
-          if (!this.port.researchModel) {
-            return { result: { research_model: targetModel, available: false, reason: 'Web research unavailable' } }
-          }
-          seenReads.add(key)
-          researchCount += 1
-          const stepId = randomUUID()
-          this.liveRouter?.steps.push({
-            id: stepId,
-            kind: 'research',
-            label: targetModel,
-            ...(query ? { detail: query } : {}),
-            state: 'running',
-            at: Date.now(),
-          })
-          this.emit(true)
-          const found = await bounded(this.port.researchModel(targetModel, query, signal), signal)
-          const st = this.liveRouter?.steps.find(item => item.id === stepId)
-          if (st) st.state = (found as { available?: boolean }).available === false ? 'error' : 'done'
-          return { result: { research_model: targetModel, ...found } }
-        }
-        const parsed = actionSchema.safeParse({ op: 'update_model_info', ...args })
-        if (!parsed.success || parsed.data.op !== 'update_model_info') {
-          return { isError: true, result: { error: parsed.success ? 'Invalid update_model_info' : parsed.error.issues[0]?.message ?? 'Invalid model update' } }
-        }
-        const saved = applyModelPatch(parsed.data)
-        this.liveRouter?.steps.push({
-          id: randomUUID(),
-          kind: 'status',
-          label: `update ${parsed.data.model}`,
-          ...(parsed.data.benchmarkNote ? { detail: parsed.data.benchmarkNote } : {}),
-          state: 'done',
-          at: Date.now(),
-        })
-        return { result: { updated_model: saved } }
+        return { isError: true, result: { error: 'No file or web work in the Router. Dispatch a Worker; only explicit user-provided model facts can be saved in a final action.' } }
       }
 
       const commitDecision = (
@@ -1254,11 +1140,16 @@ export class PulseEngine {
         projects: readonly Project[],
         source: string,
         project: string | undefined,
-        applyModelPatches: boolean,
       ) => {
         if (routingEpoch !== this.routingEpoch) return
+        const configChanged = planActions.some(a => a.op === 'write_config' || a.op === 'edit_strategy')
+        if (configChanged && catalogEpoch !== this.catalogEpoch) throw new Error('Model list changed; retry with the new catalog')
         for (const a of planActions) {
-          if (a.op === 'start') {
+          if (a.op === 'write_config' || a.op === 'edit_strategy' || a.op === 'register_trigger' || a.op === 'manage_trigger') {
+            const detail = a.op === 'write_config' ? a.priorities?.map(p => `${p.profile}: ${p.duties.join(', ')}`).join(' · ')
+              : a.op === 'register_trigger' ? a.name : a.action
+            this.liveRouter?.steps.push({ id: randomUUID(), kind: 'tool', label: a.op, ...(detail && { detail: detail.slice(0, 240) }), state: 'done', at: Date.now() })
+          } else if (a.op === 'start') {
             const targetRoute = routes[a.route]
             const routeLabel = targetRoute ? [targetRoute.worker, targetRoute.model].filter(Boolean).join(' · ') : undefined
             this.liveRouter?.steps.push({
@@ -1303,20 +1194,29 @@ export class PulseEngine {
           ...(effort ? { effort } : {}),
         } : undefined
         const s = this.store.state
-        this.store.commit(draft => applyActions(
-          draft,
-          [...currentBatch],
-          [...planActions],
-          routes,
-          watches(this.ext).map(t => t.id),
-          handled ? [...handled] : [],
-          [...projects],
-          processMeta,
-          'commit',
-          duties,
-        ))
+        this.store.commit(draft => {
+          applyActions(
+            draft,
+            [...currentBatch],
+            [...planActions],
+            routes,
+            watches(this.ext).map(t => t.id),
+            handled ? [...handled] : [],
+            [...projects],
+            processMeta,
+            'commit',
+            duties,
+            controls,
+          )
+          if (continuity) for (const item of currentBatch) {
+            const entry = draft.entries.find(e => e.id === item.id)
+            if (entry?.state === 'handled') entry.routedBy = identity
+          }
+        })
+        if (configChanged) this.routingChanged()
         for (const a of planActions) {
-          if (applyModelPatches && a.op === 'update_model_info') {
+          if (a.op === 'manage_trigger' && a.action !== 'resume') this.stopTrigger(a.id)
+          else if (a.op === 'update_model_info') {
             applyModelPatch(a)
           } else if (a.op === 'steer') {
             const liveThread = this.liveThreads.get(a.thread)
@@ -1344,7 +1244,8 @@ export class PulseEngine {
       }
 
       // Native DSH turns keep earlier tool results in the message history.
-      if (harness === 'dsh' && typeof this.port.inferTurn === 'function') {
+      if (native && this.port.inferTurn) {
+        const system = controls ? `${nativeRouterPolicy}\n${controlGuide}` : nativeRouterPolicy
         const { project, source } = batch[0]!
         const s = this.store.state
         const epoch = this.epoch
@@ -1352,7 +1253,7 @@ export class PulseEngine {
         const shortlist = buildShortlist(batch)
         const turnMode: 'user' | 'worker_ask' | 'notify' =
           source === 'user' ? 'user' : source === 'worker_ask' ? 'worker_ask' : 'notify'
-        const initialInput = JSON.stringify({
+        const initialInput = packContext({
           ...(project && { project: projects.find(p => p.id === project)?.name }),
           projects: projects.map(p => this.port.projectSummary?.(p) ?? p),
           strategy: strategy ?? activeStrategy(s.config).base,
@@ -1366,7 +1267,7 @@ export class PulseEngine {
             ...(e.project ? { project: e.project } : {}),
             ...(e.thread ? { thread: e.thread } : {}),
           })),
-          recent: recentChat(s, project, 8, 500),
+          recent, clock, handoff: continuity,
           ...readIndex(s, project, ''),
           focus: focusSummary(s, project),
           ...taskContext(s, batch),
@@ -1376,13 +1277,13 @@ export class PulseEngine {
           sources: watches(this.ext).map(t => [t.id, t.description]),
           watches: s.rules.filter(r => !r.spec && (!project || !r.project || r.project === project)).slice(-8),
         })
-        if (initialInput.length > 60000) throw new Error('Router context limit reached')
 
         const messages: RequestMessage[] = [
           { role: 'user', content: [{ type: 'text', text: initialInput }] },
         ]
         const stagedActions: Action[] = []
-        const mapMutationTool = (name: string, rawArgs: Readonly<Record<string, unknown>>): { action?: Action; error?: string } => {
+        const rejected = new Map<string, string>()
+        const mapMutationTool = (name: string, rawArgs: Readonly<Record<string, unknown>>): { action?: Action; error?: string; preview?: object } => {
           const allowedUser = turnMode === 'user'
           const allowedWorkerAsk = turnMode === 'worker_ask'
           const rawIds = rawArgs.ids ?? (batch.length === 1 ? [batch[0]!.id] : undefined)
@@ -1393,6 +1294,18 @@ export class PulseEngine {
           }
           let candidate: Record<string, unknown>
           switch (name) {
+            case 'update_model_info':
+              if (!controls) return { error: 'Model updates require an explicit user request' }
+              candidate = { ...rawArgs, op: name }
+              break
+            case 'write_config':
+            case 'edit_strategy':
+            case 'register_trigger':
+            case 'manage_trigger': {
+              if (!controls) return { error: 'Only current user messages can change Orbit settings' }
+              candidate = { ...rawArgs, op: name }
+              break
+            }
             case 'answer_task':
             case 'wait_task':
             case 'block_task': {
@@ -1499,8 +1412,9 @@ export class PulseEngine {
           // Dry-run against a cloned ledger so invalid route/project/thread errors surface immediately to the model.
           const trialActions: Action[] = [...stagedActions, parsed.data]
           try {
-            applyActions(
-              structuredClone(this.store.state),
+            const draft = structuredClone(this.store.state)
+            const preview = applyActions(
+              draft,
               batch,
               trialActions,
               routes,
@@ -1510,7 +1424,13 @@ export class PulseEngine {
               undefined,
               'preview',
               duties,
+              controls,
             )
+            if (controlTools.some(t => t.name === name)) {
+              stagedConfig = draft
+              draftVersion++
+              return { action: parsed.data, ...(preview && { preview }) }
+            }
           } catch (err) {
             return { error: describe(err) }
           }
@@ -1524,7 +1444,8 @@ export class PulseEngine {
             ? 'Final decision: no more lookups. Use the available evidence to reply, dispatch authorized work, or ask for clarification. Do not repeat staged actions.'
             : undefined
           if (instruction) messages.push({ role: 'user', content: [{ type: 'text', text: instruction }] })
-          const stepTools = buildRouterToolSchemas({ mode: turnMode, allowReads: !finalize, workerFeedback: source === 'worker' && Boolean(batch[0]?.thread) })
+          const trimmed = windowMessages(messages, stagedActions)
+          const stepTools = buildRouterToolSchemas({ mode: turnMode, allowReads: !finalize, allowControls: !!controls, workerFeedback: source === 'worker' && Boolean(batch[0]?.thread) })
           this.store.record({
             trace,
             ...runtime,
@@ -1538,7 +1459,8 @@ export class PulseEngine {
             ...(instruction ? { instruction } : {}),
             tools: stepTools.map(tool => tool.name),
             messageCount: messages.length,
-            ...(this.step === 1 ? { system: nativeRouterPolicy, input: initialInput } : {}),
+            ...(trimmed && { compactedMessages: messages }),
+            ...(this.step === 1 ? { system, input: initialInput } : {}),
           })
           if (this.liveRouter) {
             this.liveRouter.step = this.step
@@ -1550,7 +1472,7 @@ export class PulseEngine {
           const turn = await bounded(this.port.inferTurn({
             provider,
             model,
-            system: nativeRouterPolicy,
+            system,
             messages,
             tools: stepTools,
             signal,
@@ -1594,22 +1516,23 @@ export class PulseEngine {
             let anyRead = false
             let anyError = false
             let allDuplicates = true
+            const invalid = new Set<string>()
             for (const tc of turn.toolCalls) {
               if (finalize && !stepTools.some(tool => tool.name === tc.name)) {
                 throw new Error('Router requested an unavailable tool in the final decision')
               }
               const args = tc.arguments ?? {}
               if (
-                tc.name === 'recall'
+                tc.name === 'read_config'
+                || tc.name === 'recall'
                 || tc.name === 'find'
                 || tc.name === 'models'
                 || tc.name === 'inspect'
                 || tc.name === 'project_brief'
                 || tc.name === 'read_project_file'
                 || tc.name === 'research_model'
-                || tc.name === 'update_model_info'
               ) {
-                if (tc.name !== 'update_model_info') anyRead = true
+                anyRead = true
                 const exec = await executeReadAction(tc.name, args, project, projects)
                 if (!exec.duplicate) allDuplicates = false
                 if (exec.isError) anyError = true
@@ -1623,14 +1546,21 @@ export class PulseEngine {
                 const mapped = mapMutationTool(tc.name, args)
                 if (mapped.error || !mapped.action) {
                   if (finalize) throw new Error(mapped.error ?? 'Invalid final tool call')
+                  if (controlTools.some(t => t.name === tc.name) || tc.name === 'update_model_info') {
+                    invalid.add(tc.name)
+                    rejected.set(tc.name, mapped.error ?? 'Invalid configuration change')
+                  }
                   anyError = true
                   messages.push(createToolResultMessage({
                     callId: tc.id,
-                    content: [{ type: 'text', text: JSON.stringify({ ok: false, error: mapped.error ?? 'Invalid tool call' }) }],
+                    content: [{ type: 'text', text: JSON.stringify({ ok: false, error: mapped.error ?? 'Invalid tool call',
+                      ...(rejected.has(tc.name) && { hint: 'Correct this rejected tool call before finishing or the transaction will not save.' }) }) }],
                     isError: true,
                   }))
                 } else {
+                  if (!invalid.has(tc.name)) rejected.delete(tc.name)
                   stagedActions.push(mapped.action)
+                  if (mapped.preview) this.store.record({ trace, step: this.step, callId: tc.id, staged: mapped.action.op, preview: mapped.preview })
                   const routeInfo = mapped.action.op === 'start' ? routes[mapped.action.route] : undefined
                   messages.push(createToolResultMessage({
                     callId: tc.id,
@@ -1639,6 +1569,7 @@ export class PulseEngine {
                       text: JSON.stringify({
                         ok: true,
                         staged: mapped.action.op,
+                        ...(mapped.preview && { preview: mapped.preview }),
                         ...(mapped.action.op === 'start' ? { title: mapped.action.title, route: routeInfo } : {}),
                         ...(mapped.action.op === 'send' || mapped.action.op === 'steer' || mapped.action.op === 'stop' ? { thread: mapped.action.thread } : {}),
                       }),
@@ -1651,12 +1582,21 @@ export class PulseEngine {
             repeatedReads = allDuplicates
             this.emit(true)
             const taskActionsOnly = stagedActions.length > 0 && stagedActions.every(a => ['answer_task', 'wait_task', 'block_task'].includes(a.op))
-            if (!finalize && (anyRead || anyError || (!taskActionsOnly && turn.text.trim().length < 20))) continue
+            const assigned = new Set(stagedActions.flatMap(a => 'ids' in a ? a.ids : []))
+            const dispatched = batch.every(item => assigned.has(item.id))
+            if (!finalize && (anyRead || anyError || (!dispatched && !taskActionsOnly && turn.text.trim().length < 20))) continue
           }
 
+          if (rejected.size) throw new Error([...rejected.values()].join('; '))
           let finalText = turn.text.trim()
+          if (!finalize && !stagedActions.length && continuity && this.step === 1 && (continuity.notebook || finalText.length > 520)) {
+            const instruction = continuity.notebook ?? 'Do not solve the task yourself. Dispatch work now; only answer coordination or ask a brief necessary question.'
+            this.store.record({ trace, step: this.step, instruction })
+            messages.push({ role: 'user', content: [{ type: 'text', text: instruction }] })
+            continue
+          }
           if (!finalText && stagedActions.length && stagedActions.every(a => ['answer_task', 'wait_task', 'block_task'].includes(a.op))) {
-            commitDecision(stagedActions, [], batch, projects, source, project, false)
+            commitDecision(stagedActions, [], batch, projects, source, project)
             return
           }
           if (!finalText) {
@@ -1675,13 +1615,14 @@ export class PulseEngine {
             }
           }
           const finalActions: Action[] = [...stagedActions, { op: 'reply', text: finalText.slice(0, 3990) }]
-          commitDecision(finalActions, [], batch, projects, source, project, false)
+          commitDecision(finalActions, [], batch, projects, source, project)
           return
         }
         throw new Error('Router step limit reached')
       }
 
       // Path B: External harness / legacy JSON-protocol fallback (deduplicated full-turn read cache, compact routes).
+      const system = controls ? `${policy}\n${externalControlGuide}` : policy
       const readHistory: object[] = []
       const selectResultsWindow = (): object[] => {
         const picked: object[] = []
@@ -1689,7 +1630,7 @@ export class PulseEngine {
         for (let i = readHistory.length - 1; i >= 0; i--) {
           const item = readHistory[i]!
           const len = JSON.stringify(item).length
-          if (picked.length >= 3 && used + len > MAX_FALLBACK_RESULTS_CHARS) break
+          if (used + len > MAX_FALLBACK_RESULTS_CHARS) break
           picked.push(item)
           used += len
         }
@@ -1705,7 +1646,7 @@ export class PulseEngine {
         const projects = this.port.projects()
         const projectItems = projects.map(p => this.port.projectSummary?.(p) ?? p)
         const finalize = beginStep()
-        const input = JSON.stringify({
+        const input = packContext({
           ...(project && { project: projects.find(p => p.id === project)?.name }),
           projects: projectItems,
           strategy: strategy ?? activeStrategy(s.config).base,
@@ -1713,7 +1654,7 @@ export class PulseEngine {
           duties: dutyDirectory(duties),
           ...(harnessLoad ? { harnessLoad } : {}),
           inbox: batch,
-          recent: recentChat(s, project, 10, 600),
+          recent, clock, handoff: continuity,
           ...readIndex(s, project, ''),
           focus: focusSummary(s, project),
           ...taskContext(s, batch),
@@ -1726,15 +1667,14 @@ export class PulseEngine {
           ...(seenReads.size ? { completedReads: [...seenReads] } : {}),
           ...(finalize ? { mustFinalize: true } : {}),
         })
-        if (input.length > 60000) throw new Error('Router context limit reached')
-        this.store.record({ trace, ...runtime, finalize, step: ++this.step, harness, provider, model, ...(effort ? { effort } : {}), system: policy, input })
+        this.store.record({ trace, ...runtime, finalize, step: ++this.step, harness, provider, model, ...(effort ? { effort } : {}), system, input })
         if (this.liveRouter) {
           this.liveRouter.step = this.step
           this.liveRouter.phase = 'thinking'
           this.emit(true)
         }
         let rawAccum = ''
-        const raw = await bounded(this.port.infer(provider, model, policy, input, signal, {
+        const raw = await bounded(this.port.infer(provider, model, system, input, signal, {
           harness,
           ...(effort ? { effort } : {}),
           onStream: delta => {
@@ -1770,14 +1710,14 @@ export class PulseEngine {
             let allDuplicates = plan.actions.length > 0
             for (const a of plan.actions) {
               if (
-                a.op === 'recall'
+                a.op === 'read_config'
+                || a.op === 'recall'
                 || a.op === 'find'
                 || a.op === 'models'
                 || a.op === 'inspect'
                 || a.op === 'project_brief'
                 || a.op === 'read_project_file'
                 || a.op === 'research_model'
-                || a.op === 'update_model_info'
               ) {
                 const exec = await executeReadAction(a.op, a, project, projects)
                 if (!exec.duplicate) {
@@ -1795,7 +1735,12 @@ export class PulseEngine {
             this.emit(true)
             continue
           }
-          commitDecision(plan.actions, plan.handled, batch, projects, source, project, true)
+          if (!finalize && continuity && this.step === 1 && plan.actions.every(a => a.op === 'reply')
+            && (continuity.notebook || plan.actions.some(a => a.op === 'reply' && a.text.length > 520))) {
+            readHistory.push({ notice: continuity.notebook ?? 'Delegate substantive work now. Only reply directly for coordination.' })
+            continue
+          }
+          commitDecision(plan.actions, plan.handled, batch, projects, source, project)
         } catch (error) {
           if (finalize || signal.aborted || isPulseTimeout(error)) throw error
           readHistory.push({ rejected: describe(error) })

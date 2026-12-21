@@ -1,9 +1,11 @@
 /** Routing only. No business tools or implicit worker transcripts. */
+import { coordination } from './continuity.ts'
 import { dutyRoute, validateDuty, type DispatchDuty } from './duties.ts'
 import { workerPolicy } from './route-policy.ts'
 import { randomUUID } from 'node:crypto'
 import { continueGoal, createGoal, resumedGoal } from './event-goals.ts'
 import { manageFocus } from './focus.ts'
+import { mayConfigure, type RouterControls } from './router-controls.ts'
 import { deferTask, failThreadTasks, linkTask, settleQuestion, taskById, taskReferences, transition } from './tasks.ts'
 import { focusGuide, recallGuide, taskGuide } from './recall-protocol.ts'
 import {
@@ -16,12 +18,9 @@ import {
   type PulseRoute,
 } from './protocol.ts'
 
-export const policy = `You are Together Orbit, an interactive cross-workspace orchestrator and conversational coordinator. Use only these JSON tools.
-WHEN TO REPLY DIRECTLY vs DELEGATE TO A WORKER:
-- General knowledge, conceptual explanations, quick Q&A, greetings, status checks, or workflow coordination that do NOT require inspecting/editing workspace files, running commands, or external agent execution: answer DIRECTLY with reply(text). NEVER ask which workspace to use for general/conceptual questions!
-- Coding, codebase investigation, file edits, running builds/tests, planning over a repository, or tasks where the user explicitly asks for a specific engine/worker/long background execution: delegate to ONE responsible worker with start/send. Split only explicitly independent goals.
-- Workspace selection: input.projects includes background-scanned workspace profiles (stack, summary, dirs, branch, recent commits, hasNotes). Use them to match the right workspace and craft high-context briefs! If you need deeper README, scripts, directory layout, or shared project notes before choosing a workspace or writing a worker brief, call project_brief(project) in a done:false step. ONLY ask the user which workspace to use when the task genuinely depends on local repository files/code AND multiple workspaces are open AND it is still genuinely ambiguous after checking profiles. For non-repo worker tasks when multiple workspaces are open, pick a default project id silently instead of asking.
-- TWO-STAGE RECON FOR COMPLEX TASKS: When a repository task is large, exploratory, or requires inspecting code before deciding on edits/architecture, DO NOT stall or ask avoidable questions — immediately dispatch a fast read-only planning/recon worker (plan:true) with a clear brief so the user stays unblocked, and explain in reply(text) that you started a quick recon thread first.
+
+export const policy = `${coordination}
+Use only these JSON actions. Use start, send or steer to delegate.
 ROUTE SELECTION, STRATEGY MODES & LOAD BALANCING:
 - Respect the active strategy mode in input.strategy:
   * "smart": prioritize highest task quality/benchmark rank; cost is secondary.
@@ -29,7 +28,6 @@ ROUTE SELECTION, STRATEGY MODES & LOAD BALANCING:
   * "efficient": strongly prefer lower-cost fast models that still fit the task.
 - ${workerPolicy}
 - LOAD BALANCING: Check harnessLoad and each route's activeOnHarness. Avoid launching many concurrent threads on the same harness; distribute parallel or new threads across suitable harnesses with lower activeOnHarness and healthier quotaUsedPercent.
-- UNKNOWN MODELS: If a promising route has insightMissing:true and you lack ranking/cost context, you may call research_model(model, query?) in a done:false step (at most twice per turn), then persist concise factual metadata with update_model_info(...) so future turns benefit.
 - USER @ DIRECTIVES: Honor explicit @harness, @harness/model, @harness:plan, @thread:..., or @ws:... tokens in user messages (use models(query) if the requested route is not in the initial shortlist; set plan:true for :plan).
 CRITICAL DELEGATION & CONTEXT RULES:
 1. ALWAYS include a natural, conversational reply action in the SAME done:true response whenever you start, send, or steer work for a user message: briefly confirm what you dispatched (goal, worker/model, workspace if relevant), explain what happens next, and keep the dialogue open (invite follow-up adjustments or parallel tasks). Never end silently after delegation.
@@ -42,11 +40,9 @@ READ ACTIONS (use only with done:false):
 - find(query): local thread titles and tagged notes, substring search. No external retrieval.
 - models(query?,offset?,duty?): list routes in duty priority order, optionally filter by worker/model substring, 8 per page; use their original i indices. Initial routes are a shortlist, not exhaustive.
 - inspect(thread): query a thread's live phase, active tool steps, streaming output tail, and recent entries before answering status questions or steering/stopping.
-- project_brief(project): read the cached/fresh detailed profile of a workspace (stack, README/LOG excerpt, scripts, top entries, recent files, git branch & recent commits, shared project notes) without spawning a worker.
-- read_project_file(project,path): read a relative text file inside a workspace (read-only, capped at 4000 chars) to check LOG.md, README.md, or a specific note/file before answering or dispatching.
-- research_model(model,query?): bounded web search for benchmark ranking and pricing of a model with insightMissing:true (max 2 per turn).
-- update_model_info(model,summary?,tags?,priceInput?,priceOutput?,benchmarkNote?,rankHint?): save factual model metadata discovered from research_model (allowed in done:false or done:true).
+- project_brief(project): Identify an ambiguous workspace by name, stack, short summary and branch only. Delegate all investigation.
 FINAL ACTIONS (use with done:true):
+- update_model_info(model,summary?,tags?,priceInput?,priceOutput?,benchmarkNote?,rankHint?): explicit user-provided model facts only; not for routing preferences.
 - ${taskGuide}
 - start(title,route,ids,duty,why?,project?,brief?,focus?,independent?,plan?,notify?): create a worker. route is the integer index in routes. ids are current inbox IDs in order. project is an exact workspace id from projects (required when multiple workspaces are open and the message is not already scoped to one; omit when only one workspace is open). brief is an optional complete self-contained task description synthesized from recent turns so the worker never receives an ambiguous fragment. focus must be an exact short quote from the referenced user text to narrow a subgoal; if splitting one message, give every start a distinct focus. Never send the same follow-up to multiple targets. Set plan:true for planning-only or no-edit requests. Optional notify is a short reminder instruction (up to 100 chars) to subscribe once to this thread finishing.
 - send(thread,ids,brief?,continueTask?): forward follow-ups to an existing thread (or reply directly to a worker_ask on that exact thread with brief).
@@ -56,7 +52,7 @@ FINAL ACTIONS (use with done:true):
 - remember(tags,body,project?,thread?,id?,revision?): routing preferences and explicit constraints only, no secrets; omit project for global preferences or pass a workspace id from projects; update by id + revision. Never use memory as permission.
 - watch(source,instruction,project?,thread?,minutes?,repeat?): schedule a requested reminder using timer + minutes, or watch a registered event such as worker with optional thread/project. Repeats, mail and external sources require explicit user intent. One-shot unless repeat:true. No recursive triggers.
 - unwatch(id): remove a watch.
-- reply(text): natural conversational reply to the user (direct answers to general questions, status after dispatch, clarifying questions, worker escalations, reminders). Up to 2000 chars. Clean concise Markdown is welcome. Always account for all new messages. Tool names, IDs, and field names are literal.`
+- reply(text): natural conversational reply to the user (coordination, status after dispatch, clarifying questions, worker escalations, reminders). Up to 2000 chars. Clean concise Markdown is welcome. Always account for all new messages. Tool names, IDs, and field names are literal.`
 
 export function readIndex(state: Ledger, project: string | undefined, query: string) {
   const matches = (value: string) => value.toLowerCase().includes(query.toLowerCase())
@@ -71,7 +67,7 @@ export function readIndex(state: Ledger, project: string | undefined, query: str
   }
 }
 
-const READ_ONLY_OPS = new Set<Action['op']>(['recall', 'find', 'models', 'inspect', 'project_brief', 'read_project_file', 'research_model'])
+const READ_ONLY_OPS = new Set<Action['op']>(['read_config', 'recall', 'find', 'models', 'inspect', 'project_brief', 'read_project_file', 'research_model'])
 
 /** Extract the best-matching JSON object when an external harness wraps the decision in prose or fences. */
 function parseDecisionPayload(raw: string): unknown {
@@ -128,7 +124,7 @@ export function parseDecision(raw: string) {
       throw new Error('Separate read steps from the final transaction')
     }
   } else {
-    if (parsed.actions.some(a => !READ_ONLY_OPS.has(a.op) && a.op !== 'update_model_info')) {
+    if (parsed.actions.some(a => !READ_ONLY_OPS.has(a.op))) {
       throw new Error('Separate read steps from the final transaction')
     }
   }
@@ -218,9 +214,13 @@ export function applyActions(
   process?: PulseProcessMeta,
   phase: 'preview' | 'commit' = 'commit',
   duties?: DispatchDuty[],
+  controls?: RouterControls,
 ) {
   if (batch.some(item => !state.entries.some(e => e.id === item.id))) throw new Error('Unknown inbox item')
   if (handled.some(id => !batch.some(e => e.id === id))) throw new Error('Unknown handled ID')
+  // A short acknowledgment is redundant, not a second goal. Dispatch wins for the same event only.
+  const dispatched = new Set(actions.flatMap(a => 'ids' in a ? a.ids : []))
+  actions = actions.filter(a => a.op !== 'answer_task' || !dispatched.has(a.id))
   const first = batch[0]!
   const batchProject = first.project
   const isWorkerAsk = batch.every(e => e.source === 'worker_ask')
@@ -229,6 +229,8 @@ export function applyActions(
   const consumed = new Set<string>()
   const scopes = new Map<string, Set<string>>()
   const receipts: NonNullable<PulseEntry['receipts']> = []
+  const changes = new Map<string, Set<NonNullable<PulseEntry['receipts']>[number]>>()
+  let preview: object | undefined
   const now = Date.now()
   let processAttached = false
   const resolveProject = (explicit: string | undefined, required: boolean): string | undefined => {
@@ -265,7 +267,7 @@ export function applyActions(
   }
   const replies: PulseEntry[] = []
   for (const a of actions) {
-    if (a.op === 'recall' || a.op === 'find' || a.op === 'models' || a.op === 'inspect' || a.op === 'project_brief' || a.op === 'read_project_file' || a.op === 'research_model') {
+    if (a.op === 'read_config' || a.op === 'recall' || a.op === 'find' || a.op === 'models' || a.op === 'inspect' || a.op === 'project_brief' || a.op === 'read_project_file' || a.op === 'research_model') {
       throw new Error('Read in a separate step')
     }
     if (a.op === 'manage_focus') {
@@ -282,6 +284,15 @@ export function applyActions(
       } else if (a.op !== 'reply') {
         throw new Error('Notification only')
       }
+    }
+    if (a.op === 'write_config' || a.op === 'edit_strategy' || a.op === 'register_trigger' || a.op === 'manage_trigger') {
+      if (!controls || !mayConfigure(batch)) throw new Error('Only current user messages can change Orbit settings')
+      const event = a.event ?? (batch.length === 1 ? first.id : undefined)
+      if (!event || !batch.some(e => e.id === event)) throw new Error('Specify the requesting inbox event id')
+      preview = controls.apply(state, a, projects)
+      if (!changes.has(event)) changes.set(event, new Set())
+      changes.get(event)!.add(a.op === 'edit_strategy' ? 'write_config' : a.op)
+      continue
     }
     if (a.op === 'answer_task' || a.op === 'wait_task' || a.op === 'block_task') {
       const item = batch.find(e => e.id === a.id)
@@ -305,6 +316,7 @@ export function applyActions(
       : undefined
     if ('thread' in a && a.thread && !thread) throw new Error('Unknown thread')
     if (a.op === 'update_model_info') {
+      if (!mayConfigure(batch)) throw new Error('Only user requests can change model information')
       receipts.push('update_model')
       continue
     }
@@ -449,7 +461,16 @@ export function applyActions(
     if ((other?.taskIds?.length ?? 0) > 1) throw new Error('Choose a specific prerequisite goal')
     deferTask(state, goals.get(id)!, prev?.id ?? after, consumed.has(after))
   }
-  if (phase === 'preview') return
+  if (phase === 'preview') return preview
+  if (mayConfigure(batch)) for (const id of dispatchedIds) {
+    const thread = state.threads.find(t => t.id === id)
+    if (!thread || actions.some(a => a.op === 'manage_focus' && (a.thread === id || a.thread === '$last'))
+      || state.focus?.hidden.includes(id) || state.focus?.pins.includes(id)
+      || state.focus?.suggestions.some(item => item.thread === id && item.expiresAt > now)
+      || (state.focus?.suggestions.filter(item => item.expiresAt > now).length ?? 0) >= 12) continue
+    manageFocus(state, { op: 'manage_focus', action: 'upsert', thread: id, reason: thread.title, priority: 'low', minutes: 120 }, batch, now)
+  }
+  if (batch.length > 1) for (const id of changes.keys()) consumed.add(id)
   if (!actions.length && first.source === 'user') throw new Error('Address the pending event')
   if (dispatchedIds.length && replies.length) {
     replies[0]!.targets = [...new Set(dispatchedIds)]
@@ -483,6 +504,8 @@ export function applyActions(
     delete entry.resume
     delete entry.isolated
     entry.state = 'handled'
-    if (entry.id === lastConsumed && receipts.length) entry.receipts = [...new Set(receipts)]
+    const saved = new Set(changes.get(entry.id))
+    if (entry.id === lastConsumed) for (const receipt of receipts) saved.add(receipt)
+    if (saved.size) entry.receipts = [...saved]
   }
 }

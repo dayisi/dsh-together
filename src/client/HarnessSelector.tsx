@@ -29,6 +29,7 @@ import { seatRoute } from './decisions.ts'
 import { effortLabel } from './effort-label.ts'
 import { Mark } from './Mark.tsx'
 import { HarnessModelMark } from './HarnessModelMark.tsx'
+import type { FederatedHarnessKey } from './locales.ts'
 import type { NativeQuota } from '../native-quota.ts'
 import type { SubscribeNativeCatalog } from './model-catalog-events.ts'
 import { isCcSwitchReady, openCcSwitchModal, watchCcSwitchReady } from './model-catalog-events.ts'
@@ -158,7 +159,7 @@ const MEASURE_STYLE: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
 const EFFORT_THUMB_SIZE = 13
 const EFFORT_TRACK_STYLE = { '--effort-thumb-size': `${EFFORT_THUMB_SIZE}px` } as CSSProperties
 
-function harnessLabel(id: HarnessId, t: HarnessSelectorProps['t']): string {
+function harnessLabel(id: HarnessId, t: (key: FederatedHarnessKey) => string): string {
   return t(`harness.${id}` as never)
 }
 
@@ -283,11 +284,34 @@ function levelAvailable(settings: SelectionAvailability, harness: HarnessId, mod
  * @param props - runtime session seat, injected directory/command/Remote access, and locale.
  * @returns the trigger chip and, while open, the model card.
  */
-export function HarnessSelector(
-  { locked, sessionId, useProjection, directory, command, loadModels, loadQuota, peekModels, subscribeNativeCatalog, refreshDshModels, modelEfforts, modelOptions, t, ...runtime }: HarnessSelectorProps,
-) {
-  const projection = useProjection('federatedHarness') as FederatedHarnessProjection | undefined
-  const [directoryState, setDirectoryState] = useState<ModelDirectoryState>(() => directory.store.getSnapshot())
+export function HarnessSelector(props: HarnessSelectorProps) {
+  const projection = props.useProjection('federatedHarness') as FederatedHarnessProjection | undefined
+  const { directory, command, modelOptions, locked, sessionId, useProjection, t, ...runtime } = props
+  return <SharedModelPicker {...runtime} conversation={{ directory, command, modelOptions, runtime: { ...runtime, useProjection } }}
+    t={t} sessionId={sessionId} locked={locked} projection={projection} />
+}
+
+export type PickerCatalog = Pick<HarnessSelectorInjected, 'loadModels' | 'loadQuota' | 'peekModels' | 'subscribeNativeCatalog' | 'refreshDshModels'>
+interface PickerProps extends PickerCatalog {
+  projection: { selected: FederatedHarnessProjection['selected']; providers: readonly Pick<FederatedHarnessProjection['providers'][number], 'id' | 'models' | 'defaultModel'>[] } | undefined
+  sessionId: string | undefined
+  t: (key: FederatedHarnessKey) => string
+  locked: boolean
+  modelEfforts: HarnessSelectorInjected['modelEfforts']
+  conversation?: Pick<HarnessSelectorInjected, 'directory' | 'command' | 'modelOptions'> & { runtime: Readonly<Record<string, unknown>> }
+  orbit?: {
+    groups: readonly DshModelCatalogGroup[]
+    current: ModelSelection | null
+    automatic: boolean
+    select(harness: HarnessId | '', model?: PickerModel, effort?: string): Promise<boolean>
+  }
+}
+
+/** One visual model picker. The Orbit seat never invokes a conversation command or changes its model. */
+export function SharedModelPicker({ locked, sessionId, projection, conversation, orbit, loadModels, loadQuota, peekModels, subscribeNativeCatalog, refreshDshModels, modelEfforts, t }: PickerProps) {
+  const { directory, command, modelOptions } = conversation ?? {}
+  const [snapshot, setDirectoryState] = useState(() => directory?.store.getSnapshot())
+  const directoryState = snapshot ?? { groups: orbit?.groups ?? [], current: orbit?.current, status: 'ready' }
   const [dshRefresh, setDshRefresh] = useState<{ base: readonly DshModelCatalogGroup[]; groups: readonly DshModelCatalogGroup[] }>()
   const [dshRefreshing, setDshRefreshing] = useState(false)
   const [open, setOpen] = useState(false)
@@ -310,7 +334,7 @@ export function HarnessSelector(
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
-  useEffect(() => directory.store.subscribe(() => setDirectoryState(directory.store.getSnapshot())), [directory])
+  useEffect(() => directory?.store.subscribe(() => setDirectoryState(directory.store.getSnapshot())), [directory])
   useEffect(() => {
     if (typeof window === 'undefined') return
     setCcSwitchReady(isCcSwitchReady(window))
@@ -321,7 +345,7 @@ export function HarnessSelector(
     const onSwitch = (event: Event) => {
       if (event instanceof CustomEvent && event.detail === 'dsh') {
         void refreshDshModels().then(groups => {
-          setDshRefresh({ base: directory.store.getSnapshot().groups, groups })
+          setDshRefresh({ base: directory?.store.getSnapshot().groups ?? directoryGroups, groups })
         }).catch(() => undefined)
       }
     }
@@ -484,8 +508,8 @@ export function HarnessSelector(
           setDshRefreshing(true)
           setError(null)
           const groups = await refreshDshModels()
-          setDshRefresh({ base: directory.store.getSnapshot().groups, groups })
-        } else if (directoryState.status !== 'ready') {
+          setDshRefresh({ base: directory?.store.getSnapshot().groups ?? directoryGroups, groups })
+        } else if (directory && directoryState.status !== 'ready') {
           setDirectoryState(await directory.load())
         }
       } catch (reason: unknown) {
@@ -539,7 +563,7 @@ export function HarnessSelector(
   useEffect(() => {
     if (committedModel === undefined || committedModelInfo !== undefined) return
     if (selected.harness === 'dsh') {
-      if (directoryState.status === 'ready') return
+      if (!directory || directoryState.status === 'ready') return
       let active = true
       void directory.load().then(next => { if (active) setDirectoryState(next) }).catch(() => {})
       return () => { active = false }
@@ -618,7 +642,7 @@ export function HarnessSelector(
         if (!response.ok) return
         const body = await response.json() as { settings: PickerPreferences }
         if (!controller.signal.aborted) {
-          setAvailability(body.settings)
+          setAvailability(body.settings ?? {})
           setLocalFavorites(undefined)
           setLocalEfforts({})
           setLocalPickerTab(undefined)
@@ -709,7 +733,7 @@ export function HarnessSelector(
     setBusy(true)
     setError(null)
     try {
-      if (!await command(line)) throw new Error(t('error.select'))
+      if (!command || !await command(line)) throw new Error(t('error.select'))
       return true
     } catch (reason: unknown) {
       setError(errorText(reason))
@@ -796,6 +820,18 @@ export function HarnessSelector(
     setPreviewTab(tab)
   }
 
+  const selectOrbit = async (harness: HarnessId | '', model?: PickerModel, effort?: string, close = true) => {
+    if (!orbit || locked || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      if (!await orbit.select(harness, model, effort)) throw new Error(t('error.select'))
+      if (close) setOpen(false)
+    } catch (reason) {
+      setError(errorText(reason))
+    } finally { setBusy(false) }
+  }
+
   const chooseModel = (harness: HarnessId, model: PickerModel): void => {
     insight.clear()
     // The row the user clicks is the row they see: the active row's displayed
@@ -817,6 +853,7 @@ export function HarnessSelector(
       : preferred === undefined
       ? hasHiddenLevel ? allowed?.[0]?.id : undefined
       : levelAvailable(availability, harness, model, preferred) ? preferred : allowed?.[0]?.id
+    if (orbit) return void selectOrbit(harness, model, effort)
     if (effort !== undefined || rememberedPickerTab !== (viewingFavorites ? 'favorites' : 'harness')) {
       rememberSelectionMeta(harness, model, effort, viewingFavorites)
     }
@@ -826,14 +863,14 @@ export function HarnessSelector(
         setBusy(true)
         setError(null)
         try {
-          if (provider !== undefined) {
+          if (provider !== undefined && directory) {
             assertSelectionOk(await directory.select({
               provider,
               model: model.id,
               ...(effort === undefined ? {} : { reasoningEffort: effort }),
             }))
           }
-          if (!await command('/harness dsh')) throw new Error(t('error.select'))
+          if (!command || !await command('/harness dsh')) throw new Error(t('error.select'))
         } catch (reason: unknown) {
           setError(errorText(reason))
         } finally {
@@ -853,6 +890,7 @@ export function HarnessSelector(
 
   const chooseEffort = (harness: HarnessId, model: PickerModel, effort: string): void => {
     insight.clear()
+    if (orbit) return void selectOrbit(harness, model, effort, false)
     rememberSelectionMeta(harness, model, effort, viewingFavorites)
     if (harness === 'dsh') {
       const provider = model.provider?.id
@@ -860,10 +898,10 @@ export function HarnessSelector(
         setBusy(true)
         setError(null)
         try {
-          if (provider !== undefined) {
+          if (provider !== undefined && directory) {
             assertSelectionOk(await directory.select({ provider, model: model.id, reasoningEffort: effort }))
           }
-          await command('/harness dsh')
+          await command?.('/harness dsh')
         } catch (reason: unknown) {
           setError(errorText(reason))
         } finally {
@@ -922,7 +960,8 @@ export function HarnessSelector(
         ref={triggerRef}
         type="button"
         className={css.trigger}
-        aria-label={t('trigger.aria')}
+        aria-label={orbit ? t('pulse.model') : t('trigger.aria')}
+        aria-haspopup="dialog" aria-expanded={open}
         disabled={locked || projection === undefined || busy}
         onClick={() => {
           if (open) {
@@ -1016,7 +1055,7 @@ export function HarnessSelector(
                     ? <div className={css.status}>{t('menu.favoritesEmpty')}</div>
                     : isAcpHarness(activeHarness) && offered.length === 0 && status === 'ready'
                       ? <button type="button" className={css.modelButton} disabled={busy}
-                        onClick={() => { void run(`/harness ${activeHarness} @native @native`).then(ok => { if (ok) setOpen(false) }) }}>{t('manage.modelNative')}</button>
+                        onClick={() => { if (orbit) return void selectOrbit(activeHarness); void run(`/harness ${activeHarness} @native @native`).then(ok => { if (ok) setOpen(false) }) }}>{t('manage.modelNative')}</button>
                       : <div className={css.status}>{t('catalog.empty')}</div>
                   : displayRows.map(({ harness: rowHarness, model }) => {
                     const offeredLevels = (model.reasoningEfforts ?? []).filter(level => levelAvailable(availability, rowHarness, model, level.id))
@@ -1127,12 +1166,12 @@ export function HarnessSelector(
               </div>
             </div>
           </div>
-          {modelOptions === undefined ? null : (
+          {modelOptions === undefined || !conversation ? null : (
             <div className={css.options}>
               <ModelMenuOptions
                 host={modelOptions}
                 sessionId={String(sessionId)}
-                runtime={{ ...runtime, useProjection }}
+                runtime={conversation.runtime}
                 excludeIds={agentTeamMode === 'manual' ? undefined : ['agent-team']}
                 owner={{
                   locked: locked || busy,
@@ -1148,6 +1187,8 @@ export function HarnessSelector(
           )}
           {!preferencesReady ? null : (
             <div className={css.footer}>
+              {orbit && <button type="button" className={css.automatic} aria-pressed={orbit.automatic}
+                title={t('pulse.modelAutoDesc')} disabled={busy || locked} onClick={() => void selectOrbit('')}>{t('pulse.modelAuto')}</button>}
               {activeQuota?.status === 'ready'
                 ? <HarnessQuota key={activeHarness} quota={activeQuota} style={quotaStyle} t={t}
                     onOpen={refreshOnQuotaHover ? handleQuotaHoverOpen : undefined} /> : null}

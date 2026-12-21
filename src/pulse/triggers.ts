@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { createGoal, continueGoal } from './event-goals.ts'
 import { dutyRoute, meaning, type DispatchDuty } from './duties.ts'
 import { linkTask, transition } from './tasks.ts'
-import type { Ledger, Project, PulseEntry, PulseRoute, PulseRule, PulseThread } from './protocol.ts'
+import type { Ledger, Project, PulseCommand, PulseEntry, PulseRoute, PulseRule, PulseThread } from './protocol.ts'
 import type { CreateTrigger, TriggerSpec } from './trigger-schema.ts'
 
 /** @param spec Five-field cron in an IANA time zone. @param now Last scheduled check. @returns Next due instant without a second scheduler. */
@@ -82,6 +82,34 @@ export function addTrigger(s: Ledger, input: CreateTrigger, projects: Project[],
   if (spec.kind === 'timer') rule.due = nextDue(spec, now)
   if (spec.kind === 'program') condition(spec.script)
   s.rules.push(rule)
+}
+
+/** @param s Ledger draft. @param c User-authorized switch or removal, without credential operations. */
+export function changeTrigger(s: Ledger, c: Extract<PulseCommand, { op: 'toggle' | 'remove' }>) {
+  const rule = s.rules.find(r => r.id === c.id)
+  if (!rule || c.id === 'user') throw new Error('Trigger changed')
+  if (c.op === 'remove' && rule.spec?.kind === 'mail' && (rule.bound || rule.health !== 'unbound')) throw new Error('Disconnect the mailbox first')
+  if (c.op === 'toggle' && c.enabled) {
+    if (rule.spec?.kind === 'mail' && (!rule.bound || rule.health === 'auth' || rule.health === 'cursor')) throw new Error('Bind the mailbox first')
+    if (rule.spec?.kind === 'timer') rule.due = nextDue(rule.spec, Date.now())
+    delete rule.health
+    rule.enabled = true
+  } else {
+    rule.enabled = false
+    if (rule.health === 'authorizing') rule.health = 'auth'
+    for (const task of s.tasks ?? []) if (task.triggerId === rule.id && task.confirmation && !task.links.length && task.status !== 'dismissed') {
+      if (c.op === 'remove') transition(task, 'dismissed')
+      else { task.confirmation = 'required'; transition(task, 'blocked', 'Awaiting user confirmation') }
+    }
+    if (c.op === 'remove') {
+      for (const e of s.entries) if (e.triggerId === rule.id && (e.state === 'pending' || e.state === 'failed')) {
+        e.state = 'ignored'
+        delete e.failure
+      }
+      s.rules.splice(s.rules.indexOf(rule), 1)
+      if (s.mailCursors) delete s.mailCursors[rule.id]
+    }
+  }
 }
 
 /** @param s Draft. @param rule Matched enabled definition. @param now Occurrence time. @param payload Untrusted mail headers only. @param id Stable source key. */

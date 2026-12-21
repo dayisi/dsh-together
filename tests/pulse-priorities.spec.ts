@@ -7,10 +7,10 @@ import { createAssistantMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { dutyChoices, validateDuty } from '../src/pulse/duties.ts'
 import { PulseEngine, type RouterPort } from '../src/pulse/engine.ts'
 import { PulseExtensions } from '../src/pulse/extensions.ts'
-import { command, routing, type PulseRoute, type RouteCandidate, type StrategyEdit } from '../src/pulse/protocol.ts'
+import { command, ledger, routing, type PulseRoute, type RouteCandidate, type StrategyEdit } from '../src/pulse/protocol.ts'
 import { activeStrategy, routeKey } from '../src/pulse/route-policy.ts'
 import { prioritize } from '../src/pulse/priorities.ts'
-import { compactRouteHint } from '../src/pulse/native-tools.ts'
+import { buildRouterToolSchemas, compactRouteHint } from '../src/pulse/native-tools.ts'
 import { openPulseStore } from '../src/pulse/store.ts'
 
 const flash = 'deepseek-v4.1-flash'
@@ -21,7 +21,7 @@ const metrics = ['epoch-eci', 'arena-web', 'arena-agent', 'arena-text'] as const
 const clean: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
 const wait = (test: () => void) => vi.waitFor(test, { timeout: 1500, interval: 10 })
-function setup(dir?: string) {
+function setup(dir?: string, steps = 3) {
   const root = dir ?? mkdtempSync(join(tmpdir(), 'pulse-policy-'))
   const store = openPulseStore(root)
   const ext = new PulseExtensions()
@@ -58,7 +58,7 @@ function setup(dir?: string) {
     },
   }
   ext.registerTrigger({ id: 'user', description: 'user' })
-  const engine = new PulseEngine(store, ext, port, { workers: 1, steps: 3, batchMs: 2, timeoutMs: 2000 })
+  const engine = new PulseEngine(store, ext, port, { workers: 1, steps, batchMs: 2, timeoutMs: 2000 })
   clean.push(async () => { await engine.dispose(); if (!dir) rmSync(root, { recursive: true, force: true }) })
   const ready = async () => {
     await engine.routing(true)
@@ -636,4 +636,161 @@ it('uses independent batch deadlines and detaches a hung batch without publishin
     await wait(() => expect(store.state.tasks?.[0]?.reason).toMatch(/Batch 2\/2:.*exceeded 2 seconds/))
     expect((await engine.routing()).duties!.balanced!.every(d => !d.calibrated)).toBe(true)
   } finally { timeout.mockRestore() }
+})
+
+const timer = { name: '每周进度', instruction: '提醒我检查进度', spec: { kind: 'timer', cron: '0 9 * * 1', zone: 'Asia/Shanghai' } }
+const configTools = ['read_config', 'write_config', 'edit_strategy', 'register_trigger', 'manage_trigger']
+
+type Call = [string, Record<string, unknown>]
+function controlTurns(port: RouterPort, respond: (index: number, messages: string[]) => Call[] | string) {
+  let index = 0
+  port.inferTurn = async req => {
+    const step = index++
+    if (!step) {
+      expect(req.tools.map(t => t.name)).toEqual(expect.arrayContaining(configTools))
+      expect(req.system).toContain('recover the full plan')
+    }
+    const result = respond(step, req.messages.filter(m => m.role === 'tool' || m.role === 'user').map(m => JSON.stringify(m)))
+    const text = typeof result === 'string' ? result : ''
+    const toolCalls = typeof result === 'string' ? [] : result.map(([name, args], i) => ({ id: ToolCallId(`call-${step}-${i}`), name, arguments: args }))
+    return { text, toolCalls, message: createAssistantMessage({ source: { model: req.model, provider: req.provider },
+      content: text ? [{ type: 'text', text }] : toolCalls.map(call => ({ type: 'tool-call' as const, ...call, arguments: JSON.stringify(call.arguments) })) }) }
+  }
+}
+const resultAt = (messages: string[], i: number) => JSON.parse(JSON.parse(messages[i]!).content[0].text)
+
+it('stages a long proposal, edits multiple profiles and duties, reads the draft, then persists the real order and effort with a named trigger', async () => {
+  const { engine, ready, store, port, levels, root } = setup(undefined, 6)
+  levels.set('codex', ['low', 'high'])
+  levels.set('dsh', ['off', 'high'])
+  const before = await ready()
+  const previous = randomUUID(), id = randomUUID()
+  store.commit(s => s.entries.push({ id: previous, source: 'router', state: 'notice', at: Date.now(), text: '建议'.repeat(350) + '完整方案末尾' }))
+  let triggerId: string | undefined
+  controlTurns(port, (step, messages) => {
+    if (!step) {
+      expect(messages[0]).not.toContain('完整方案末尾')
+      return [['read_config', { section: 'plan', entry: previous }], ['read_config', { section: 'routes', duty: 'code' }]]
+    }
+    if (step === 1) {
+      expect(resultAt(messages, 1).text).toContain('完整方案末尾')
+      const rows: { worker: string; route: string; efforts: string[] }[] = resultAt(messages, 2).items
+      const first = rows.find(c => c.worker === 'codex')!, second = rows.find(c => c.worker === 'dsh')!
+      expect(first.efforts).toEqual(['low', 'high'])
+      return [['write_config', { workers: 5, router: second.route, effort: 'high', priorities: [
+        { profile: 'balanced', duties: ['code', 'research', 'data', 'general'], order: [first.route, second.route],
+          overrides: [{ route: first.route, effort: 'low' }] },
+        { profile: 'smart', duties: ['writing'], order: [second.route], overrides: [{ route: first.route, skip: true }] },
+      ] }], ['register_trigger', timer], ['read_config', { section: 'routes', duty: 'code' }], ['read_config', { section: 'triggers' }]]
+    }
+    expect(store.state.config?.workers).toBeUndefined()
+    expect(store.state.rules).toHaveLength(0)
+    expect(resultAt(messages, 5)).toMatchObject({ staged: true, items: [expect.objectContaining({ worker: 'codex', effort: 'low' }),
+      expect.objectContaining({ worker: 'dsh' }), expect.objectContaining({ worker: 'claude' })] })
+    triggerId = resultAt(messages, 4).preview.id
+    expect(resultAt(messages, 6).items[0]).toMatchObject({ id: triggerId, enabled: true, name: timer.name })
+    return '已按方案设置，并添加每周进度提醒。'
+  })
+  engine.request({ op: 'send', id, text: '按刚才的方案应用，并添加每周进度提醒。' })
+  await wait(() => expect(store.state.entries.find(e => e.id === id)?.state).toBe('handled'))
+  const saved = ledger.parse(JSON.parse(readFileSync(join(root, 'pulse', 'state.v1.json'), 'utf8')))
+  expect(saved.entries.find(e => e.id === id)?.receipts).toEqual(['write_config', 'register_trigger'])
+  expect(saved.config).toMatchObject({ workers: 5, harness: 'dsh', model: flash, effort: 'high' })
+  expect(saved.rules).toMatchObject([{ id: triggerId, name: timer.name, source: 'timer', mode: 'notify', enabled: true, due: expect.any(Number) }])
+  expect(saved.threads).toHaveLength(0)
+  const after = await engine.routing()
+  for (const duty of ['code', 'research', 'data', 'general']) {
+    const row = after.duties!.balanced!.find(d => d.id === duty)!
+    expect(row.order).toEqual([codex, dsh, claude].map(routeKey))
+    expect(row.efforts?.[routeKey(codex)]).toBe('low')
+  }
+  expect(after.duties!.smart!.find(d => d.id === 'writing')?.skip).toEqual([routeKey(codex)])
+  expect(after.duties!.efficient).toEqual(before.duties!.efficient)
+  const prepared = prioritize(await port.prepare(saved.config), saved, after)
+  const code = prepared.duties!.find(d => d.id === 'code')!
+  expect(dutyChoices(code, prepared.routes, prepared.hints)[0]?.route).toEqual({ ...codex, effort: 'low' })
+})
+
+it('exposes only issued config references, preserves atomicity on unsupported effort and discards an optimistic answer', async () => {
+  const { engine, store, port, ready } = setup(undefined, 5)
+  await ready()
+  controlTurns(port, (step, messages) => {
+    if (!step) return [['register_trigger', timer], ['write_config', { router: 'r1' }], ['read_config', { section: 'routes' }]]
+    if (step === 1) {
+      expect(resultAt(messages, 2).error).toContain('read_config')
+      return [['write_config', { workers: 7, priorities: [{ profile: 'balanced', duties: ['code'], order: ['r1'], overrides: [{ route: 'r1', effort: 'invalid' }] }] }]]
+    }
+    expect(resultAt(messages, 4).error).toContain('Unsupported Worker effort')
+    return '已经修改成功'
+  })
+  engine.request({ op: 'send', id: randomUUID(), text: '设置路由并添加提醒' })
+  await wait(() => expect(store.state.entries[0]?.state).toBe('failed'))
+  expect(store.state.rules).toHaveLength(0)
+  expect(store.state.config).toBeUndefined()
+  expect(store.state.entries).toHaveLength(1)
+  expect(store.state.entries[0]?.receipts).toBeUndefined()
+  expect(store.state.entries[0]?.failure).toContain('Unsupported Worker effort')
+})
+
+it('keeps strategy edits on the draft when the panel opens and rejects an obsolete catalog before saving', async () => {
+  const { engine, ready, store, port } = setup(undefined, 6)
+  await ready()
+  controlTurns(port, (step, messages) => {
+    if (!step) return [['edit_strategy', { action: 'create', source: 'balanced', name: '项目专用' }]]
+    if (step === 1) {
+      const id = resultAt(messages, 1).preview.id
+      return [['edit_strategy', { action: 'addDuty', id, name: '巡检', description: '日常检查' }],
+        ['edit_strategy', { action: 'select', id }], ['read_config', { section: 'overview' }]]
+    }
+    expect(resultAt(messages, 4).duties).toContainEqual(expect.objectContaining({ name: '巡检' }))
+    expect(resultAt(messages, 4).active).toBe(resultAt(messages, 1).preview.id)
+    engine.modelsChanged()
+    return '已保存项目专用策略'
+  })
+  engine.request({ op: 'send', id: randomUUID(), text: '创建项目专用策略' })
+  await wait(() => expect(store.state.entries[0]?.failure).toContain('Model list changed'))
+  expect(store.state.config).toBeUndefined()
+})
+
+it('edits priorities through the external JSON loop, assigns receipts to the requesting messages and retries a rejected batch without side effects', async () => {
+  const { engine, store, port, ready, levels } = setup(undefined, 5)
+  levels.set('codex', ['low', 'high'])
+  await ready()
+  const first = randomUUID(), second = randomUUID()
+  const prepare = port.prepare
+  port.prepare = async config => ({ ...await prepare(config), harness: 'codex', provider: '', model: codex.model })
+  let steps = 0
+  port.infer = async (_p, _m, system, raw) => {
+    expect(system).toContain('write_config(')
+    const input = JSON.parse(raw)
+    if (++steps === 1) return JSON.stringify({ done: false, actions: [{ op: 'read_config', section: 'routes', query: 'codex' }] })
+    expect(store.state.rules).toHaveLength(0)
+    expect(store.state.config).toBeUndefined()
+    if (steps === 3) expect(input.results.at(-1).rejected).toContain('Unsupported Worker effort')
+    const route = input.results[0].items[0].route
+    return JSON.stringify({ done: true, actions: [
+      { op: 'register_trigger', event: second, ...timer },
+      { op: 'write_config', event: first, router: route, effort: 'low', preferences: [{ route, action: 'prefer' }],
+        priorities: [{ profile: 'efficient', duties: ['writing'], order: [route], overrides: [{ route, effort: steps === 2 ? 'invalid' : 'high' }] }] },
+      { op: 'reply', text: '已更新优先级，也添加了提醒' },
+    ] })
+  }
+  engine.request({ op: 'send', id: first, text: '改写作配置' })
+  engine.request({ op: 'send', id: second, text: '添提醒' })
+  await wait(() => expect(store.state.entries.slice(0, 2).map(e => e.state)).toEqual(['handled', 'handled']))
+  expect(steps).toBe(3)
+  expect(store.state.rules).toHaveLength(1)
+  expect(store.state.config).toMatchObject({ harness: 'codex', model: codex.model, effort: 'low', preferences: [{ ...codex, action: 'prefer' }] })
+  expect(store.state.duties!.efficient!.find(d => d.id === 'writing')?.efforts).toEqual({ [routeKey(codex)]: 'high' })
+  expect(store.state.entries.slice(0, 2).map(e => e.receipts)).toEqual([['write_config'], ['register_trigger']])
+})
+
+it('never advertises configuration controls on worker inquiries, notifications, or a resumed task', () => {
+  for (const mode of ['worker_ask', 'notify', 'user'] as const) {
+    const tools = buildRouterToolSchemas({ mode, allowReads: true, workerFeedback: true, allowControls: mode !== 'user' })
+    expect(tools.filter(t => configTools.includes(t.name))).toEqual([])
+  }
+  const final = buildRouterToolSchemas({ mode: 'user', allowReads: false }).map(t => t.name)
+  expect(final).not.toContain('read_config')
+  expect(final).toEqual(expect.arrayContaining(configTools.slice(1)))
 })

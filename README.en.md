@@ -101,6 +101,10 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
 
 Select the tilted ring icon in the left sidebar to open Orbit. Try sending “Check test coverage” followed by “Once that passes review, list the improvements.” Every message has a processing record. The Router can reply directly, combine related instructions or create separate tasks for independent goals. In the **Tasks** tab, group by project or update date, search and filter by status. Select a task to discuss it or a linked session for the full result. [How it works and how to extend it](.agents/notes/implemented/architecture/2026-12-20-pulse-dispatch.md)
 
+The Router uses the Together model picker, including favorites and reasoning effort. Switching models carries over current tasks, recent outcomes, Focus and notes without replacing running threads. Workers handle research, planning and execution. Say “Remember to run tests first in this project” to record a lasting preference.
+
+Try “Set the thread limit to 5” or “Remind me to check blocked tasks at 9 a.m. Shanghai time every Monday.” When asked to apply a proposal, the Router can save routing settings, edit strategies and manage triggers. Select the receipt below the message to inspect the result. Mailboxes still require manual binding.
+
 **Triggers** shows the permanent chat source and recent events. Select **New trigger** to name an email, schedule or automation source and define what happens when it fires. Connect the mailbox first. Mail can only notify you or propose a task for your approval. A processed event means the Router made a decision, not that a task passed review.
 
 In **Routing**, choose the Router model separately from the Worker strategy. New threads default to **Balanced**. The Router matches tasks to duties by description. Add duties, inspect models, reorder or skip routes and set reasoning effort per duty. For example, choose low effort for **Routine work** and high effort for **Software development** on the same model. Only supported levels appear. These settings do not change regular chat preferences.

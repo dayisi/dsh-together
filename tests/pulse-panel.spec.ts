@@ -35,6 +35,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', async () => {
     IconPauseOutlineRegular: icon,
     IconPlayOutlineRegular: icon,
     IconPinFillRegular: icon,
+    IconRefreshOutlineRegular: icon,
     IconPinOutlineRegular: icon,
     IconRightUpOutlineRegular: icon,
     IconSearchOutlineRegular: icon,
@@ -509,24 +510,23 @@ it('renders model/effort picker, dispatches configure commands, and shows live r
   expect(container.textContent).toContain('正在输出流式分析结果...')
 
   // Expanding live ProcessDisclosure rows reveals their step timelines
-  const disclosures = [...container.querySelectorAll('button[aria-expanded="false"]')].filter(b => b.getAttribute('aria-haspopup') !== 'menu') as HTMLButtonElement[]
+  const disclosures = [...container.querySelectorAll('button[aria-expanded="false"]')].filter(b => !b.hasAttribute('aria-haspopup')) as HTMLButtonElement[]
   expect(disclosures.length).toBeGreaterThanOrEqual(2)
   for (const toggle of disclosures) await act(async () => { toggle.click() })
   expect(container.textContent).toContain('搜索上下文')
   expect(container.textContent).toContain('read_file')
 
-  // Quick effort cycle button sends configure command for next effort level
-  const effortBtn = [...container.querySelectorAll('button')].find(b => b.getAttribute('aria-label')?.startsWith(`${zh['pulse.effort']}:`))
-  expect(effortBtn).toBeDefined()
-  await act(async () => { effortBtn!.click() })
-  expect(commands[0]).toEqual({ op: 'configure', effort: 'high' })
-
-  // Model menu opens via portal and dispatches configure preserving compatible effort
   await click(zh['pulse.model'])
-  const claudeItem = [...document.body.querySelectorAll('[role=menuitemradio]')].find(el => el.textContent?.includes('Claude 4')) as HTMLButtonElement | undefined
-  expect(claudeItem).toBeDefined()
-  await act(async () => { claudeItem!.click() })
-  expect(commands[1]).toEqual({ op: 'configure', harness: 'dsh', provider: 'anthropic', model: 'claude-4', effort: 'low' })
+  const menu = document.body.querySelector('[role=dialog][data-picker-layout]')!
+  const slider = menu.querySelector<HTMLInputElement>('input[type=range]')!
+  expect(slider.getAttribute('aria-valuetext')).toBe('Low')
+  await act(async () => { slider.value = '1'; Simulate.change(slider) })
+  await act(async () => { Simulate.keyUp(slider, { key: 'End' }) })
+  expect(commands[0]).toEqual({ op: 'configure', harness: 'dsh', provider: 'deepseek', model: 'deepseek-reasoner', effort: 'high' })
+  const other = [...menu.querySelectorAll('button')].find(el => el.textContent?.includes('Claude 4'))!
+  await act(async () => { other.click() })
+  expect(commands[1]).toEqual({ op: 'configure', harness: 'dsh', provider: 'anthropic', model: 'claude-4', effort: 'high' })
+  expect(document.body.querySelector('[data-picker-layout]')).toBeNull()
 })
 
 it('renders strategy mode selector, @ autocomplete menu, inline anchored live worker cards, pagination, and Intelligent UI bridge', async () => {
@@ -679,7 +679,7 @@ it('lets the user switch the Pulse Router to an external Harness + model + reaso
   await act(async () => { trigger!.click() })
 
   // Switch tab to Codex harness
-  const codexTab = [...document.body.querySelectorAll('[role="tab"]')].find(b => b.textContent?.includes('Codex')) as HTMLButtonElement | undefined
+  const codexTab = [...document.body.querySelectorAll('[role="tab"]')].find(b => b.getAttribute('aria-label')?.includes('Codex')) as HTMLButtonElement | undefined
   expect(codexTab).toBeDefined()
   await act(async () => { codexTab!.click() })
 
@@ -687,10 +687,10 @@ it('lets the user switch the Pulse Router to an external Harness + model + reaso
   view.revision++
   await act(async () => { stream.dispatchEvent(new MessageEvent('view', { data: JSON.stringify(view) })) })
   expect(codexTab!.getAttribute('aria-selected')).toBe('true')
-  expect(document.body.querySelector('[role="menu"]')?.textContent).toContain(zh['pulse.modelAuto'])
+  expect(document.body.querySelector('[data-picker-layout]')?.textContent).toContain(zh['pulse.modelAuto'])
 
   // Select GPT-5.6 Luna on Codex
-  const codexModel = [...document.body.querySelectorAll('[role="menuitemradio"]')].find(b => b.textContent?.includes('GPT-5.6 Luna')) as HTMLButtonElement | undefined
+  const codexModel = [...document.body.querySelectorAll('[data-picker-layout] button')].find(b => b.textContent?.includes('GPT-5.6 Luna')) as HTMLButtonElement | undefined
   expect(codexModel).toBeDefined()
   await act(async () => { codexModel!.click() })
   expect(commands[0]).toEqual({
