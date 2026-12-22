@@ -18,7 +18,8 @@ type PrepareEnvelope = () => Promise<HandoffEnvelope>
 
 /** Official transaction with the configured federated handoff as its summary. */
 export class NativeHandoffCompaction extends BasicCompactionEngine {
-  static override inject = ['tokenMeter']
+  // Follow the host's engine: the service list differs between DSH versions.
+  static override inject = [...BasicCompactionEngine.inject]
 
   private readonly pending = new WeakMap<Agent, {
     readonly prepare: PrepareEnvelope

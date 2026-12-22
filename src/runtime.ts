@@ -784,7 +784,7 @@ export class FederatedHarnessRuntime extends Service {
       this.liveAgents = agents
       scope.effect(() => () => { if (this.liveAgents === agents) this.liveAgents = undefined })
     })
-    ctx.isolate('compaction').inject(['tokenMeter'], (scope) => {
+    ctx.isolate('compaction').inject([...NativeHandoffCompaction.inject], (scope) => {
       const engine = new NativeHandoffCompaction(scope)
       this.nativeCompaction = engine
       scope.effect(() => () => {
@@ -792,7 +792,7 @@ export class FederatedHarnessRuntime extends Service {
       })
     })
     // Manual checkpoints require the SessionStore on the engine's own context.
-    ctx.isolate('compaction').inject(['tokenMeter', 'sessions'], scope => {
+    ctx.isolate('compaction').inject([...NativeHandoffCompaction.inject], scope => {
       const engine = new NativeHandoffCompaction(scope)
       this.manualCompaction = engine
       scope.effect(() => () => {
