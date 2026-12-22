@@ -10,6 +10,7 @@ import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
 import type { ExternalHarnessId, HarnessModelInfo, HarnessRuntimeDetails, HarnessProviderInfo, InstructionDeliveryChannel } from './contracts.ts'
 import { isExternalHarness } from './harness-ids.ts'
 import type { AcpProbeError } from './providers/acp-connection.ts'
+import type { CommandDiscovery } from './session-commands.ts'
 import { parseMemberActivityRows, type MemberActivitySnapshot } from './team-activity.ts'
 
 /** A local diagnostic for a submitted message, native instruction, or rule file. */
@@ -248,6 +249,37 @@ export const MODEL_INVOCATIONS: readonly InvocationDescriptor[] = [{
       throw new TypeError('Invalid member activity')
     }
     return { revision: parseTraceTurn(value.revision), rows: parseMemberActivityRows(value.rows) }
+  }),
+}, {
+  id: 'dsh-harness-together#federatedHarnessModels/discoverCommands',
+  service: REMOTE_NAMESPACE,
+  namespace: REMOTE_NAMESPACE,
+  method: 'discoverCommands',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'sessionId', wire: 'sessionId', source: 'json', codec: codec('SessionId', parseString) },
+    { name: 'expected', wire: 'expected', source: 'json', codec: codec('HarnessId', parseString) },
+  ],
+  result: codec('CommandDiscovery', (value): CommandDiscovery | null => {
+    if (value === null) return null
+    if (typeof value !== 'object' || !('added' in value) || !('names' in value) || !Array.isArray(value.names)) {
+      throw new TypeError('Invalid command directory')
+    }
+    return { added: parseBoolean(value.added), names: value.names.map(parseString) }
+  }),
+}, {
+  id: 'dsh-harness-together#federatedHarnessModels/nativeSkills',
+  service: REMOTE_NAMESPACE,
+  namespace: REMOTE_NAMESPACE,
+  method: 'nativeSkills',
+  invocation: { kind: 'direct' },
+  parameters: [{ name: 'sessionId', wire: 'sessionId', source: 'json', codec: codec('SessionId', parseString) }],
+  result: codec('HarnessSkills', value => {
+    if (!Array.isArray(value)) throw new TypeError('Invalid skill catalog')
+    return value.map((row: unknown) => {
+      if (!row || typeof row !== 'object' || !('name' in row) || !('description' in row)) throw new TypeError('Invalid skill')
+      return { name: parseString(row.name), description: parseString(row.description) }
+    })
   }),
 }, {
   id: 'dsh-harness-together#federatedHarnessModels/instructionTraces',

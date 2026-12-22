@@ -29,6 +29,8 @@ export const TYPERT_MANIFEST = {
       description: 'Resolve each registered Harness model catalog and runtime diagnostics.',
       tags: [],
       members: [
+        { kind: 'method' as const, name: 'discoverCommands', signature: 'discoverCommands(sessionId: string, expected: string): Promise<CommandDiscovery | null>' },
+        { kind: 'method' as const, name: 'nativeSkills', signature: 'nativeSkills(sessionId: string): Promise<readonly HarnessSkill[]>' },
         { kind: 'method' as const, name: 'nativeQuota', signature: 'nativeQuota(harness: string): Promise<NativeQuota>' },
         { kind: 'method' as const, name: 'runtimeStatus', signature: 'runtimeStatus(harness: string, probe: boolean): Promise<FederatedRuntimeStatus>' },
         { kind: 'method' as const, name: 'instructionTraces', signature: 'instructionTraces(sessionId: string, turn: number): Promise<readonly InstructionTrace[]>' },
@@ -48,6 +50,12 @@ export type LoadedHarnessPolicy = Pick<FederatedRuntimeStatus, 'profileEnabled' 
 
 /** Expose the plugin's native model catalogs to the connected clients. */
 export class FederatedHarnessCatalogService extends TypertRemoteService {
+  /** @returns Aliases in the selected provider's order and whether the DSH registry changed. */
+  discoverCommands(sessionId: string, expected: string) { return this.runtime.discoverCommands(sessionId, expected) }
+
+  /** @returns Workspace skills from the current provider without launching a turn. */
+  nativeSkills(sessionId: string) { return this.runtime.nativeSkills(sessionId) }
+
   /** @returns Local diagnostics for a single Session turn, independent of model history. */
   instructionTraces(sessionId: string, turn: number): Promise<readonly InstructionTrace[]> {
     return this.runtime.instructionTraces(sessionId, turn)

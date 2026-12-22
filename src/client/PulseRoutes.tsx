@@ -149,7 +149,8 @@ export function PulseRoutes({ t, data, request, onEvaluate }: { t: Translate; da
   const profiles = strategyList(data.config)
   const active = activeStrategy(data.config)
   const selected = profiles.find(p => p.id === selection) ?? active
-  const signature = JSON.stringify([data.config, data.priorityVersion, data.workers?.map(w => [w.id, w.activeThreads, w.monthlyDispatches, w.quotaUsedPercent, w.models.map(m => [m.id, m.efforts, m.defaultEffort])]),
+  const ranking = data.entries.some(e => e.source === 'system' && e.systemEvent && e.state === 'pending')
+  const signature = JSON.stringify([data.config, data.priorityVersion, ranking, data.workers?.map(w => [w.id, w.activeThreads, w.monthlyDispatches, w.quotaUsedPercent, w.models.map(m => [m.id, m.efforts, m.defaultEffort])]),
     data.models?.map(g => [g.id, g.models.map(m => [m.id, m.efforts, m.defaultEffort])])])
   useEffect(() => {
     const controller = new AbortController()

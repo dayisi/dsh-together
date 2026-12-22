@@ -10,6 +10,9 @@ import type {
 import { claudeApiFailure, ClaudeMessageMapper } from './claude-protocol.ts'
 import { isClaudeTaskFrame, type ClaudeTaskFrame } from './claude-task-events.ts'
 
+/** Terminal-only actions that are not valid SDK prompts. */
+export const CLAUDE_TERMINAL_COMMANDS = ['exit', 'quit', 'statusline'] as const
+
 /** Prompt stream owned by a native session, not by any one foreground turn. */
 export interface ClaudeSessionInput extends AsyncIterable<SDKUserMessage> {
   push(message: SDKUserMessage, onYield?: () => void): void
@@ -97,6 +100,7 @@ export class ClaudeQuerySession {
   private lastFailure: ClaudeRunOutcome['failure']
   private lastBinding: HarnessBinding | undefined
   private commands: NativeCommand[] | undefined
+  private skills = new Set<string>()
   private terminal: readonly string[] = []
   private commandsChanged: HarnessTurnRequest['onCommands']
 
@@ -160,7 +164,7 @@ export class ClaudeQuerySession {
     this.wakePending = false
     const wakeId = this.wakeId
     this.wakeId = undefined
-    if (wakeId !== undefined) this.agent.inbox.remove(wakeId)
+    if (wakeId !== undefined) this.agent?.inbox.remove(wakeId)
     return new Promise<ClaudeRunOutcome>((resolve, reject) => {
       const first = this.reader === undefined
       const onAbort = (): void => {
@@ -168,7 +172,7 @@ export class ClaudeQuerySession {
       }
       const active: ActiveTurn = {
         request, resolve, reject, onAbort,
-        promptSent: first,
+        promptSent: first && !request.nativeCommand,
       }
       this.active = active
       request.signal.addEventListener('abort', onAbort, { once: true })
@@ -230,13 +234,24 @@ export class ClaudeQuerySession {
   }
 
   private replaceCommands(session: string, rows: unknown): void {
-    this.commands = nativeCommands(rows, this.terminal)
+    this.commands = nativeCommands(rows, this.terminal, this.skills)
     this.commandsChanged?.(session, this.commands)
   }
 
   private async read(): Promise<void> {
     try {
       this.query = this.hooks.start(this)
+      const first = this.active
+      if (first?.request.nativeCommand) {
+        const { nativeCommand, prompt, images, onMessage, signal } = first.request
+        const rows = nativeCommands(await this.query.supportedCommands(), CLAUDE_TERMINAL_COMMANDS)
+        signal.throwIfAborted()
+        if (this.stopped || first !== this.active) return
+        if (!rows.some(row => row.name === nativeCommand)) throw new Error(`Claude Code no longer advertises /${nativeCommand}`)
+        this.commands = rows
+        this.input.push(this.hooks.message(prompt, images, this.promptUuid), onMessage && (() => onMessage([prompt], images)))
+        first.promptSent = true
+      }
       if (this.active !== undefined) this.hooks.promptSubmitted?.(this.active.request, true)
       for await (const message of this.query) {
         if (this.stopped) break
@@ -255,7 +270,8 @@ export class ClaudeQuerySession {
         }
         const events = this.mapper.accept(message)
         if (message.type === 'system' && message.subtype === 'init') {
-          this.terminal = ['exit', 'quit', 'statusline', ...(message.terminal_slash_commands ?? [])]
+          this.skills = new Set(message.skills)
+          this.terminal = [...CLAUDE_TERMINAL_COMMANDS, ...(message.terminal_slash_commands ?? [])]
           this.replaceCommands(message.session_id, message.slash_commands)
           const snapshot = this.commands
           // The CLI's enriched directory is optional. Never hold up the stream or overwrite a newer push.
@@ -368,11 +384,13 @@ export class ClaudeQuerySession {
   }
 
   private wake(): void {
+    const agent = this.agent
+    if (!agent) return
     if (this.stopped || this.active !== undefined || this.wakePending
       || (this.pending.length === 0 && this.waiters.size === 0)) return
     this.wakePending = true
     const epoch = this.wakeEpoch
-    void this.agent.whenIdle().then(() => {
+    void agent.whenIdle().then(() => {
       if (this.stopped || this.active !== undefined || epoch !== this.wakeEpoch) return
       if (this.pending.length === 0 && this.waiters.size === 0) { this.wakePending = false; return }
       const message = createUserMessage({
@@ -380,7 +398,7 @@ export class ClaudeQuerySession {
         content: [{ type: 'text', text: 'Claude Code' }],
       })
       this.wakeId = message.id
-      this.agent.followup(message)
+      agent.followup(message)
     }).catch(error => { void this.stop(error).catch(this.hooks.reportError) })
   }
 
@@ -401,7 +419,7 @@ export class ClaudeQuerySession {
     this.wakeEpoch += 1
     const wakeId = this.wakeId
     this.wakeId = undefined
-    if (wakeId !== undefined) this.agent.inbox.remove(wakeId)
+    if (wakeId !== undefined) this.agent?.inbox.remove(wakeId)
     this.controller.abort(reason)
     for (const waiter of this.waiters) waiter.reject(reason)
     this.waiters.clear()

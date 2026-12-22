@@ -1,4 +1,5 @@
 /** Strategy mutations operate on the displayed catalog, not on transient numeric model indexes. */
+import { isRouterHarness } from '../harness-ids.ts'
 import { dutiesFor, maxDuties, meaning } from './duties.ts'
 import type { Ledger, PulseCommand, PulseRoute, PulseRouterConfig, RoutingPage } from './protocol.ts'
 import { activeStrategy, routeKey, strategyList } from './route-policy.ts'
@@ -136,6 +137,7 @@ export function configure(s: Ledger, c: Extract<PulseCommand, { op: 'configure' 
   const next: PulseRouterConfig = { ...(s.config ?? {}) }
   if (c.harness !== undefined) {
     if (c.harness) {
+      if (!isRouterHarness(c.harness)) throw new Error('Router requires native session tool isolation')
       next.harness = c.harness
       if (c.harness !== 'dsh') delete next.provider
     } else {

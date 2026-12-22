@@ -48,16 +48,18 @@ const processMeta = z.object({
 })
 
 const discussion = z.object({ id: key, request: z.string().max(600), status: z.enum(['completed', 'dismissed']), outcome: z.string().max(500).optional() })
+const systemEvent = z.enum(['evaluate_routes', 'initialize_routes'])
+export type SystemEvent = z.infer<typeof systemEvent>
 const entry = z.object({
   routedBy: z.object({ harness: key, provider: key.optional(), model: z.string().max(256), effort: key.optional() }).optional(),
   triggerId: key.optional(), triggerName: label.optional(), isolated: z.boolean().optional(), resume: key.optional(),
   mail: z.object({ from: z.string().max(512), subject: z.string().max(512) }).optional(),
   discussion: discussion.optional(), responseTo: key.optional(), failure: z.string().max(500).optional(),
-  evaluation: z.enum(['zh', 'en']).optional(),
+  systemEvent: systemEvent.optional(), evaluation: z.enum(['zh', 'en']).optional(),
   id: key, source: key, automatic: z.boolean().optional(), targets: z.array(key).optional(), truncated: z.boolean().optional(),
   receipts: z.array(z.enum(['remember', 'watch', 'unwatch', 'stop', 'steer', 'update_model', 'manage_focus',
     'write_config', 'register_trigger', 'manage_trigger'])).optional(),
-  text, at: revision, project: key.optional(), thread: key.optional(), task: key.optional(), taskIds: z.array(key).optional(),
+  text: z.string().trim().min(1), at: revision, project: key.optional(), thread: key.optional(), task: key.optional(), taskIds: z.array(key).optional(),
   state: z.enum(['pending', 'handled', 'failed', 'notice', 'ignored']),
   process: processMeta.optional(),
 })
@@ -309,7 +311,6 @@ export interface PulseWorkerCatalogEntry {
 export interface PulseView extends Omit<Ledger, 'threads' | 'orders' | 'duties' | 'mailCursors'> {
   processing?: string[]
   priorityVersion?: number
-  evaluationProgress?: { id: string; batch: number; batches: number }
   projects: Project[]
   threads: Omit<PulseThread, 'messages'>[]
   sources: string[]
@@ -335,7 +336,8 @@ export const command = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('strategy'), edit: strategyEdit, revision: revision.optional(), snapshot: key.optional() }),
   z.strictObject({ op: z.literal('focus'), action: z.enum(['pin', 'unpin', 'hide', 'restore']), thread: key }),
   z.strictObject({ op: z.literal('send'), id: z.uuid(), task: key.optional(), project: key.optional(), thread: key.optional(), text }),
-  z.strictObject({ op: z.literal('evaluate'), id: z.uuid(), replaces: key.optional(), evaluation: z.enum(['zh', 'en']), text }),
+  z.strictObject({ op: z.literal('trigger_system'), systemEvent: z.literal('evaluate_routes'), id: z.uuid(),
+    replaces: key.optional(), language: z.enum(['zh', 'en']), text }),
   z.strictObject({
     op: z.literal('configure'),
     workers: routerConfig.shape.workers,
@@ -414,9 +416,8 @@ export const action = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('answer_task'), id: key, text: z.string().trim().min(1).max(4000) }),
   z.strictObject({ op: z.literal('wait_task'), id: key, after: key }),
   z.strictObject({ op: z.literal('block_task'), id: key, reason: z.string().trim().min(1).max(500) }),
-  z.strictObject({ op: z.literal('reply'), text: z.string().trim().min(1).max(4000) }),
+  z.strictObject({ op: z.literal('reply'), text: z.string().trim().min(1) }),
 ])
-export const decision = z.strictObject({ actions: z.array(action).min(1).max(16), done: z.boolean(), handled: z.array(key).max(32).optional() })
 export type Action = z.infer<typeof action>
 export type ControlAction = Extract<Action, { op: Exclude<keyof typeof controlInputs, 'read_config'> }>
 

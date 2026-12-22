@@ -3,4 +3,5 @@ lib/
 coverage/
 *.log
 .artifacts/
+.tmp/
 .DS_Store

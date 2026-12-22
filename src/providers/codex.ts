@@ -1,3 +1,4 @@
+import { codexSkills } from './codex-skills.ts'
 import { compactCodexThread } from './codex-compact.ts'
 import { NativeQuotaCache, codexQuota, type NativeQuotaSlot } from '../native-quota.ts'
 import { nativeHarnessError } from '../harness-errors.ts'
@@ -12,6 +13,7 @@ import { codexModelsFromList } from '../catalog.ts'
 import type {
   HarnessProvider,
   HarnessProviderInfo,
+  HarnessSkill,
   HarnessModelInfo,
   HarnessTurnRequest,
   HarnessTurnResult,
@@ -25,7 +27,6 @@ import {
   CodexAppServerProtocol,
   CodexStreamLostError,
   codexInitializeParams,
-  codexTurnInput,
   isActiveWriterConflict,
 } from './codex-protocol.ts'
 import type { CodexProtocolResult } from './codex-protocol.ts'
@@ -304,7 +305,8 @@ export class CodexManagedProvider implements HarnessProvider {
   readonly info: HarnessProviderInfo
   /** Turns this provider drives, so DSH quitting stops every one of them. */
   private readonly live = new Set<LiveTurn>()
-  private readonly compacting = new Map<AbortController, Promise<void>>()
+  private readonly skillRequests = new Map<string, Promise<readonly HarnessSkill[]>>()
+  private readonly utilities = new Map<AbortController, Promise<unknown>>()
 
   constructor(
     private readonly ctx: Context,
@@ -406,7 +408,7 @@ export class CodexManagedProvider implements HarnessProvider {
   async prepareAccountSwitch(): Promise<void> {
     if (resolve(resolveCodexHome(this.config)) !== join(homedir(), '.codex')
       || (this.config.env.HOME && resolve(this.config.env.HOME) !== homedir())) throw new Error('HARNESS_CUSTOM_HOME')
-    if (this.live.size || this.compacting.size || this.quota.probing) throw new Error('HARNESS_BUSY')
+    if (this.live.size || this.utilities.size || this.quota.probing) throw new Error('HARNESS_BUSY')
     await this.quota.forget()
   }
 
@@ -480,15 +482,37 @@ export class CodexManagedProvider implements HarnessProvider {
     }
   }
 
-  async compactThread(thread: string, cwd: string, signal: AbortSignal): Promise<void> {
-    const controller = new AbortController()
-    const deadline = AbortSignal.any([controller.signal, signal, AbortSignal.timeout(this.config.recoverDeadlineMs)])
-    const operation = this.runCompaction(thread, cwd, deadline, controller)
-    this.compacting.set(controller, operation)
-    try { await operation } finally { this.compacting.delete(controller) }
+  /** Share only in-flight discovery. A new menu must see the current account and enabled skills. */
+  async listSkills(cwd: string) {
+    const pending = this.skillRequests.get(cwd)
+    if (pending) return pending
+    const request = this.utility(cwd, AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS), async (transport, version, signal) => {
+      transport.start()
+      await transport.request('initialize', codexInitializeParams(version), signal)
+      transport.notify('initialized')
+      await transport.flush()
+      const result = await transport.request('skills/list', { cwds: [cwd] }, signal)
+      return codexSkills(result, cwd).map(({ name, description }) => ({ name, description }))
+    })
+    this.skillRequests.set(cwd, request)
+    try { return await request } finally { this.skillRequests.delete(cwd) }
   }
 
-  private async runCompaction(thread: string, cwd: string, signal: AbortSignal, controller: AbortController): Promise<void> {
+  async compactThread(thread: string, cwd: string, signal: AbortSignal): Promise<void> {
+    return this.utility(cwd, AbortSignal.any([signal, AbortSignal.timeout(this.config.recoverDeadlineMs)]),
+      (transport, version, deadline) => compactCodexThread(transport, version, thread, cwd, deadline))
+  }
+
+  private async utility<T>(cwd: string, signal: AbortSignal,
+    run: (transport: JsonRpcLineTransport, version: string, signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController()
+    const operation = this.runUtility(cwd, AbortSignal.any([controller.signal, signal]), controller, run)
+    this.utilities.set(controller, operation)
+    try { return await operation } finally { this.utilities.delete(controller) }
+  }
+
+  private async runUtility<T>(cwd: string, signal: AbortSignal, controller: AbortController,
+    run: (transport: JsonRpcLineTransport, version: string, signal: AbortSignal) => Promise<T>): Promise<T> {
     const launch = await this.resolveAppServerLaunch(signal)
     signal.throwIfAborted()
     const child = this.ctx.subprocess.spawn({
@@ -497,9 +521,9 @@ export class CodexManagedProvider implements HarnessProvider {
       graceMs: this.config.disposeGraceMs,
     })
     const transport = new JsonRpcLineTransport(child.stdout!, child.stdin!)
-    void child.done.then(() => controller.abort(new Error('Codex exited before confirming compaction')), error => controller.abort(error))
+    void child.done.then(() => controller.abort(new Error('Codex exited before completing the request')), error => controller.abort(error))
     try {
-      await compactCodexThread(transport, launch.clientVersion, thread, cwd, signal)
+      return await run(transport, launch.clientVersion, signal)
     } finally {
       await stopAppServer(transport, child)
     }
@@ -509,8 +533,8 @@ export class CodexManagedProvider implements HarnessProvider {
     request.signal.throwIfAborted()
     const launch = await this.resolveAppServerLaunch(request.signal)
     request.signal.throwIfAborted()
-    const mcpArgv = codexMcpArgv(request)
-    ensureStaticMcpConfig(resolveCodexHome(this.config), sessionsRootOf(request))
+    const mcpArgv = request.orbit ? [] : codexMcpArgv(request)
+    if (!request.orbit) ensureStaticMcpConfig(resolveCodexHome(this.config), sessionsRootOf(request))
     const instructions = developerInstructions(request)
     const child = this.ctx.subprocess.spawn({
       argv: [...launch.argv, 'app-server', ...mcpArgv],
@@ -525,6 +549,7 @@ export class CodexManagedProvider implements HarnessProvider {
       child.stdin as NonNullable<SubprocessHandle['stdin']>,
       {
         clientVersion: launch.clientVersion,
+        ...(request.orbit && { orbit: request.orbit }),
         cwd: request.cwd,
         mode: request.mode,
         ...(request.allowSubagents === undefined ? {} : { allowSubagents: request.allowSubagents }),
@@ -570,6 +595,7 @@ export class CodexManagedProvider implements HarnessProvider {
       try {
         await protocol.initialize()
       } catch (error: unknown) {
+        if (request.orbit) throw error
         const owned = await this.runOwnedTurn(request, protocol, error)
         if (owned === undefined) throw describeStartFailure(error, request.binding)
         return owned
@@ -587,12 +613,12 @@ export class CodexManagedProvider implements HarnessProvider {
       }
       let result: CodexProtocolResult
       try {
-        result = await protocol.run(request.prompt, request.images, request.steering)
+        result = await protocol.run(request.prompt, request.images, request.steering, request.structuredHandoff?.userText)
       } catch (error: unknown) {
         // A stream that stopped answering is recoverable: the thread record
         // still holds the turn, so the conversation reconnects instead of
         // failing on an app-server that is already gone.
-        if (!(error instanceof CodexStreamLostError)) throw error
+        if (request.orbit || !(error instanceof CodexStreamLostError)) throw error
         return await this.reconnect(request, protocol, error, launch)
       }
       return {
@@ -619,8 +645,8 @@ export class CodexManagedProvider implements HarnessProvider {
    * Session that asked for it, and the thread record keeps what it had reached.
    */
   async dispose(): Promise<void> {
-    for (const controller of this.compacting.keys()) controller.abort()
-    await Promise.allSettled(this.compacting.values())
+    for (const controller of this.utilities.keys()) controller.abort()
+    await Promise.allSettled(this.utilities.values())
     const live = [...this.live]
     this.live.clear()
     await Promise.all(live.map(async turn => {
@@ -770,7 +796,7 @@ export class CodexManagedProvider implements HarnessProvider {
         await steerOwnedTurn(ipc, {
           threadId,
           text: message.text,
-          input: codexTurnInput(message.text, message.images),
+          input: await protocol.turnInput(message.text, message.images),
           cwd: request.cwd,
         })
         request.onMessage?.([message.text], message.images)
@@ -780,7 +806,7 @@ export class CodexManagedProvider implements HarnessProvider {
         outcome = await runOwnedTurn({
           threadId,
           text: request.prompt,
-          input: codexTurnInput(request.prompt, request.images),
+          input: await protocol.turnInput(request.prompt, request.images, request.structuredHandoff?.userText),
           cwd: request.cwd,
           ...(model === undefined ? {} : { model }),
           ...(effort === undefined ? {} : { effort }),

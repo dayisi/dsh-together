@@ -1,5 +1,6 @@
 /** Shared ACP turn driver; product launch details are supplied by the Host profile. */
-import { nativeCommands, type NativeCommand } from '../session-commands.ts'
+import type { NativeCommand } from '../session-commands.ts'
+import { AcpCommands } from './acp-commands.ts'
 import { nativeTodos } from '../native-tasks.ts'
 import { createLlmError, type FederatedFailureCode } from '../harness-errors.ts'
 import { Buffer } from 'node:buffer'
@@ -24,6 +25,7 @@ import { readCursorCliQuota } from './cursor-quota.ts'
 import { kimiCatalog } from './kimi-catalog.ts'
 import { readStandaloneCliQuota } from './quota-cli.ts'
 import { acpToolDisplay, acpToolReady, mergeAcpTool, type AcpToolState } from './acp-tools.ts'
+import { evaluateWorkspacePermission } from '../workspace-permission.ts'
 
 const require = createRequire(import.meta.url)
 const pluginManifest = z.object({ version: z.string().min(1) })
@@ -35,6 +37,8 @@ export interface AcpProviderConfig {
   readonly models: readonly HarnessModelInfo[]
   readonly env: Readonly<Record<string, string>>
   readonly startupTimeoutMs: number
+  /** Maximum wait for an asynchronous directory after ACP opens a session. */
+  readonly commandDiscoveryTimeoutMs?: number
   /** How long an ACP prompt may take to settle after an interjection requests its cancellation. */
   readonly steerCancelTimeoutMs: number
   /** Cursor TUI settling time before requesting the built-in usage completion. */
@@ -307,6 +311,7 @@ export class AcpManagedProvider implements HarnessProvider {
   private readonly active = new Map<string, { child: SubprocessHandle; connection?: AcpConnection }>()
   private disposed = false
   private readonly catalogLifetime = new AbortController()
+  private readonly commandProbes = new Set<Promise<readonly NativeCommand[]>>()
   private readonly catalogProbes = new Map<string | undefined, Promise<readonly HarnessModelInfo[]>>()
   private readonly quota = new NativeQuotaCache()
   private quotaWork: Promise<void> | undefined
@@ -377,6 +382,66 @@ export class AcpManagedProvider implements HarnessProvider {
     return managed === undefined ? launch : { ...launch, source: 'managed' }
   }
 
+  private async openProbe(launch: CursorLaunch, cwd: string, commands?: AcpCommands) {
+    const child = this.ctx.subprocess.spawn({
+      argv: [...launch.argv, ...this.product.argv], cwd, env: launch.env,
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 4096 } }, graceMs: this.config.disposeGraceMs,
+    })
+    try {
+      if (child.stdin === undefined || child.stdout === undefined) throw new Error('ACP subprocess did not expose stdio')
+      const connection = new AcpConnection(child.stdin, child.stdout, async (method, params, isRequest) => {
+        if (!isRequest) {
+          if (method === 'session/update') commands?.accept(params)
+          return
+        }
+        if (method === 'session/request_permission') return cancelled
+        throw new Error('ACP discovery does not provide host capabilities')
+      })
+      void child.done.then(() => connection.close(createLlmError('ACP process exited', 'FEDERATED_HARNESS_PROCESS_EXIT')), () => connection.close(createLlmError('ACP process failed', 'FEDERATED_HARNESS_PROCESS_EXIT')))
+      return { child, connection }
+    } catch (error) {
+      child.terminate()
+      await child.waitForExit()
+      throw error
+    }
+  }
+
+  /** Preview workspace commands without resuming a conversation, sending a prompt or publishing DSH tools. */
+  async listCommands(cwd: string, signal: AbortSignal): Promise<readonly NativeCommand[]> {
+    const pending = this.probeCommands(cwd, AbortSignal.any([signal, this.catalogLifetime.signal, AbortSignal.timeout(this.config.startupTimeoutMs)]))
+    this.commandProbes.add(pending)
+    try { return await pending }
+    finally { this.commandProbes.delete(pending) }
+  }
+
+  private async probeCommands(cwd: string, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const launch = await this.resolveLaunch(this.configuredPath())
+    signal.throwIfAborted()
+    const commands = new AcpCommands()
+    const { connection, child } = await this.openProbe(launch, cwd, commands)
+    try {
+      const init = await initializeAcp(connection, signal, this.product.id === 'cursor', this.product.formElicitation)
+      const sessions = acpObject(acpObject(init.agentCapabilities)?.sessionCapabilities)
+      const opened = acpObject(await connection.request('session/new', { cwd, mcpServers: [] }, signal))
+      const sessionId = opened?.sessionId
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('ACP did not return a session ID')
+      try {
+        return await commands.wait(sessionId, signal, this.config.commandDiscoveryTimeoutMs ?? this.config.startupTimeoutMs) ?? []
+      } finally {
+        // Only release the new probe, never a user's existing thread. Bound cleanup even on cancellation.
+        const method = acpObject(sessions?.delete) ? 'session/delete' : acpObject(sessions?.close) ? 'session/close' : undefined
+        if (method) await connection.request(method, { sessionId }, AbortSignal.timeout(this.config.disposeGraceMs)).catch(error => {
+          this.ctx.logger?.debug('Together: ACP command probe cleanup failed: %s', error instanceof Error ? error.name : 'unknown')
+        })
+      }
+    } finally {
+      connection.close()
+      child.terminate()
+      await child.waitForExit()
+    }
+  }
+
   private async probeModels(path: string | undefined): Promise<readonly HarnessModelInfo[]> {
     const signal = AbortSignal.any([this.catalogLifetime.signal, AbortSignal.timeout(this.config.startupTimeoutMs)])
     let cwd: string | undefined
@@ -395,17 +460,9 @@ export class AcpManagedProvider implements HarnessProvider {
       signal.throwIfAborted()
       cwd = await mkdtemp(join(tmpdir(), 'dsh-acp-models-'))
       signal.throwIfAborted()
-      child = this.ctx.subprocess.spawn({
-        argv: [...launch.argv, ...this.product.argv], cwd, env: launch.env,
-        stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 4096 } }, graceMs: this.config.disposeGraceMs,
-      })
-      if (child.stdin === undefined || child.stdout === undefined) throw new Error('ACP subprocess did not expose stdio')
-      connection = new AcpConnection(child.stdin, child.stdout, async (method, _params, isRequest) => {
-        if (!isRequest) return undefined
-        if (method === 'session/request_permission') return cancelled
-        throw new Error('ACP model discovery does not provide host capabilities')
-      })
-      void child.done.then(() => connection?.close(createLlmError('ACP process exited', 'FEDERATED_HARNESS_PROCESS_EXIT')), () => connection?.close(createLlmError('ACP process failed', 'FEDERATED_HARNESS_PROCESS_EXIT')))
+      const probe = await this.openProbe(launch, cwd)
+      child = probe.child
+      connection = probe.connection
       phase = 'acp-initialize'
       const initialized = await initializeAcp(connection, signal, this.product.id === 'cursor')
       if (this.product.id === 'cursor') {
@@ -490,16 +547,14 @@ export class AcpManagedProvider implements HarnessProvider {
 
   /** Execute one prompt on a new ACP connection; load the existing native session when bound. */
   async runTurn(request: HarnessTurnRequest): Promise<HarnessTurnResult> {
-    if (request.permission.sandbox === 'read-only') {
-      throw new Error(`${this.product.name} uses native tool permissions and cannot enforce DSH read-only mode. Use a Harness that supports DSH read-only restrictions.`)
-    }
-    if (request.permission.approval !== 'ask') {
-      throw new Error(`${this.product.name} requires a DSH preset that can answer native permission requests. Choose interactive or automatic approval.`)
-    }
     if (request.mode !== 'default' || request.replacesRange !== undefined
       || request.replacesTurnId !== undefined || request.replacesPromptUuid !== undefined || request.rewindToUuid !== undefined) {
       throw new Error(`${this.product.name} ACP does not support DSH plan mode or editing prior native turns.`)
     }
+    const antigravityBypass = this.product.id === 'antigravity'
+      && request.permission.sandbox === 'danger-full-access'
+      && request.permission.approval === 'never'
+      && request.allowSubagents !== false
     const key = String(request.dshSessionId)
     if (this.disposed || this.active.has(key)) throw new Error('ACP session is unavailable or already running')
     request.signal.throwIfAborted()
@@ -512,10 +567,11 @@ export class AcpManagedProvider implements HarnessProvider {
     try {
       request.signal.throwIfAborted()
       if (this.disposed || this.active.has(key)) throw new Error('ACP session is unavailable or already running')
+      const extraFlags = antigravityBypass ? ['--dangerously-skip-permissions'] : []
       child = this.ctx.subprocess.spawn({
         argv: nativeRules?.afterCommand === true
-          ? [...launch.argv, ...this.product.argv, ...nativeRules.flags]
-          : [...launch.argv, ...(nativeRules?.flags ?? []), ...this.product.argv],
+          ? [...launch.argv, ...this.product.argv, ...nativeRules.flags, ...extraFlags]
+          : [...launch.argv, ...(nativeRules?.flags ?? []), ...this.product.argv, ...extraFlags],
         cwd: request.cwd, env: nativeRules?.env ?? launch.env,
         stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 4096 } }, graceMs: this.config.disposeGraceMs,
       })
@@ -527,8 +583,7 @@ export class AcpManagedProvider implements HarnessProvider {
     this.active.set(key, active)
     void child.done.then(() => active.connection?.close(createLlmError('ACP process exited', 'FEDERATED_HARNESS_PROCESS_EXIT')), () => active.connection?.close(createLlmError('ACP process failed', 'FEDERATED_HARNESS_PROCESS_EXIT')))
     let sessionId: string | undefined
-    // session/new can emit updates before its response reveals the new id.
-    const catalogs = new Map<string, NativeCommand[]>()
+    const catalogs = new AcpCommands()
     let activePrompt: AcpPrompt | undefined
     let promptAccepted: Promise<void> | undefined
     const pendingSteers: QueuedSteer[] = []
@@ -610,6 +665,25 @@ export class AcpManagedProvider implements HarnessProvider {
             this.ctx.logger?.info('federated-harness: %s member subagent launch refused by the delegation policy', this.product.name)
             return reject === undefined ? cancelled : { outcome: { outcome: 'selected', optionId: reject.optionId } }
           }
+          const verdict = evaluateWorkspacePermission({
+            permission: request.permission,
+            cwd: request.cwd,
+            toolName: display.name,
+            ...(state.title === undefined ? {} : { title: state.title }),
+            ...(state.kind === undefined ? {} : { kind: state.kind }),
+            arguments: state.rawInput ?? display.arguments,
+            ...(state.locations === undefined ? {} : { locations: state.locations }),
+            ...(state.content === undefined ? {} : { content: state.content }),
+          })
+          if (verdict.decision === 'allow') {
+            return interactionSignal.aborted ? cancelled : { outcome: { outcome: 'selected', optionId: allow.optionId } }
+          }
+          if (verdict.decision === 'deny') {
+            this.ctx.logger?.info('federated-harness: %s tool %s denied by permission policy: %s', this.product.name, state.title ?? display.name, verdict.reason)
+            return interactionSignal.aborted || reject === undefined
+              ? cancelled
+              : { outcome: { outcome: 'selected', optionId: reject.optionId } }
+          }
           try {
             const approved = await request.interaction.approve({
               nativeCallId: callId, toolName: state.title ?? 'ACP tool',
@@ -638,10 +712,8 @@ export class AcpManagedProvider implements HarnessProvider {
         const update = acpObject(frame.update)
         const kind = update?.sessionUpdate
         if (kind === 'available_commands_update') {
-          if (sessionId === undefined && catalogs.size >= 8 && !catalogs.has(frame.sessionId)) return
-          const commands = nativeCommands(update?.availableCommands)
-          catalogs.set(frame.sessionId, commands)
-          if (sessionId !== undefined) request.onCommands?.(sessionId, commands)
+          const commands = catalogs.accept(frame, sessionId)
+          if (sessionId !== undefined && commands) request.onCommands?.(sessionId, commands)
           return
         }
         if (activePrompt === undefined || sessionId === undefined) return
@@ -799,12 +871,18 @@ export class AcpManagedProvider implements HarnessProvider {
           opened = applied ?? opened
         }
       }
-      if (this.product.id === 'antigravity' || this.product.id === 'kimi') {
+      if ((this.product.id === 'antigravity' || this.product.id === 'kimi') && !antigravityBypass) {
         await selectDefaultApprovalMode(this.product, connection, sessionId, sessionOptions, opened, startup)
       }
       const turnBlocks = [request.structuredHandoff?.context, request.structuredHandoff?.userText ?? request.prompt]
         .filter((text): text is string => text !== undefined && text !== '')
       request.signal.throwIfAborted()
+      if (request.nativeCommand) {
+        const commands = await catalogs.wait(sessionId, startup, this.config.commandDiscoveryTimeoutMs ?? this.config.startupTimeoutMs)
+        if (!commands?.some(row => row.name === request.nativeCommand)) {
+          throw new Error(`ACP no longer advertises /${request.nativeCommand}`)
+        }
+      }
       const receipt = await request.structuredHandoff?.recordAttempt(sessionId)
       const runPrompt = async (blocks: readonly string[], images: readonly HarnessTurnImage[], onSubmitted?: () => void) => {
         const interactions = new AbortController()
@@ -854,9 +932,6 @@ export class AcpManagedProvider implements HarnessProvider {
         await delivery.promise
       })
       const instructions = nativeSystemPrompt ? [] : systemBlocks.map(block => block.text)
-      if (request.nativeCommand && !(catalogs.get(sessionId) ?? request.binding?.commands)?.some(row => row.name === request.nativeCommand)) {
-        throw new Error(`ACP no longer advertises /${request.nativeCommand}`)
-      }
       // ACP recognizes the slash at the beginning of the first text block only.
       const blocks = request.nativeCommand ? [...turnBlocks, ...instructions] : [...instructions, ...turnBlocks]
       let stopReason = await runPrompt(blocks, request.images, () => {
@@ -922,6 +997,7 @@ export class AcpManagedProvider implements HarnessProvider {
     await Promise.all([
       ...active.map(({ child }) => child.waitForExit()),
       Promise.allSettled(this.catalogProbes.values()),
+      Promise.allSettled(this.commandProbes),
       this.quotaWork,
     ])
   }

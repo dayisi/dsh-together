@@ -1,4 +1,7 @@
 import { installCompactPicker } from './compact-command.ts'
+import { installSlashMenu } from './SlashMenu.ts'
+import type { HarnessSkill } from '../contracts.ts'
+import type { CommandDiscovery } from '../session-commands.ts'
 import { listExtensions } from './extension-manager.ts'
 import { createExtensionSettingsSource, TOGETHER_EXTENSION_SETTINGS_SLOT } from './extension-settings-contract.ts'
 import type { NativeQuota } from '../native-quota.ts'
@@ -104,6 +107,8 @@ export async function fetchDshModelCatalog(scope: {
 }
 
 interface RemoteModelsHandle {
+  discoverCommands(sessionId: string, expected: string): Promise<RemoteAnswer<CommandDiscovery | null>>
+  nativeSkills(sessionId: string): Promise<RemoteAnswer<readonly HarnessSkill[]>>
   nativeQuota(harness: string): Promise<RemoteAnswer<NativeQuota>>
   instructionTraces(sessionId: string, turn: number): Promise<RemoteAnswer<readonly InstructionTrace[]>>
   memberActivity(sessionId: string, turn: number, step: number, after: number): Promise<RemoteAnswer<MemberActivitySnapshot | null>>
@@ -177,6 +182,17 @@ export function apply(ctx: ClientContext): void {
   const modelCache = new Map<string, FederatedModelsResult>()
   const modelRequests = new Map<string, Promise<FederatedModelsResult>>()
   const nativeCatalogEvents = createNativeCatalogEvents()
+  ctx.inject(['inputTriggers', 'sessions', 'slots', 'locale', 'remote'], scope => {
+    installSlashMenu(scope, sessions, nativeCatalogEvents.subscribe, async sessionId => {
+      const result = await (await mountModels()).nativeSkills(sessionId)
+      if (!result.ok) throw new Error(result.error.message)
+      return result.value
+    }, async (sessionId, harness) => {
+      const result = await (await mountModels()).discoverCommands(sessionId, harness)
+      if (!result.ok) throw new Error(result.error.message)
+      return result.value
+    })
+  })
   ctx.on('connection/reset', () => { modelCache.clear(); modelRequests.clear() })
   const loadModels = async (harness: string, refresh: ModelCatalogRefresh): Promise<FederatedModelsResult> => {
     const cached = modelCache.get(harness)

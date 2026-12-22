@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it, vi } from 'vitest'
-import { openAcpMcpHttp } from '../src/providers/acp-mcp-http.ts'
+import { openAcpMcpHttp, openOrbitMcp } from '../src/providers/acp-mcp-http.ts'
 
 const serverPath = fileURLToPath(new URL('../mcp-server/federated-mcp.mjs', import.meta.url))
 
@@ -51,4 +51,23 @@ it('forwards an authenticated MCP connection to the original session-scoped tool
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
+})
+
+it('exposes only this Orbit session’s tools to an authenticated local client and expires them on abort', async () => {
+  const owner = new AbortController()
+  const execute = vi.fn(async () => ({ result: { found: true } }))
+  const bridge = await openOrbitMcp({ tools: [{ name: 'find', description: 'Find', parameters: { type: 'object' } }], execute }, owner.signal)
+  const send = (method: string, params = {}, auth = bridge.entry.headers[0]!.value) => fetch(bridge.entry.url, {
+    method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', method, id: '1', params }),
+  })
+  try {
+    expect((await send('tools/list', {}, 'Bearer wrong')).status).toBe(403)
+    expect(await (await send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } })).json()).toMatchObject({ result: { capabilities: { tools: {} } } })
+    expect(await (await send('tools/list')).json()).toMatchObject({ result: { tools: [{ name: 'find' }] } })
+    expect(JSON.stringify(await (await send('tools/call', { name: 'shell' })).json())).not.toContain('found')
+    expect(await (await send('tools/call', { name: 'find', arguments: { query: 'hello' } })).json()).toMatchObject({ result: { isError: false, content: [{ type: 'text', text: '{"found":true}' }] } })
+    expect(execute).toHaveBeenCalledExactlyOnceWith('find', { query: 'hello' })
+  } finally { owner.abort(); await bridge.close() }
+  await expect(send('tools/list')).rejects.toThrow()
 })

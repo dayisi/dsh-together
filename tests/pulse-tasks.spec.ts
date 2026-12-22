@@ -1,10 +1,10 @@
+import { scriptedSession } from './pulse-native-fixture.ts'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createAssistantMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { PulseEngine, type RouterPort, type RouterTurnRequest } from '../src/pulse/engine.ts'
+import { PulseEngine, type RouterPort } from '../src/pulse/engine.ts'
 import { PulseExtensions, type PulseJob } from '../src/pulse/extensions.ts'
 import { openPulseStore } from '../src/pulse/store.ts'
 import { applyActions } from '../src/pulse/router.ts'
@@ -14,7 +14,7 @@ import { command, type PulseEntry } from '../src/pulse/protocol.ts'
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const f of cleanup.splice(0)) await f() })
 const routes = [{ worker: 'dsh', model: 'deepseek-v4.1-flash' }, { worker: 'codex', model: 'gpt-5.6-luna' }]
-const limits = { workers: 0, steps: 4, batchMs: 2, timeoutMs: 2000 }
+const limits = { workers: 0, batchMs: 2, timeoutMs: 2000 }
 const plan = (...actions: object[]) => JSON.stringify({ done: true, actions })
 const start = (e: PulseEntry) => ({ op: 'start', ids: [e.id], title: e.text.slice(0, 40), route: 0 })
 const reply = (text: string) => ({ op: 'reply', text })
@@ -41,7 +41,7 @@ function fixture(infer: (input: Input) => string | Promise<string>, run: (job: P
     projects: () => ['A', 'B'].map(id => ({ id, name: id, path: `/tmp/${id}` })),
     prepare: async () => ({ provider: 'deepseek', model: 'deepseek-v4.1-flash', routes: routes.slice(0, count),
       hints: routes.slice(0, count).map((r, i) => ({ ...r, i })) }),
-    infer: async (_p, _m, _s, text) => { const input = JSON.parse(text); inputs.push(input); return infer(input) },
+    runSession: scriptedSession(text => { const input = JSON.parse(text); inputs.push(input); return infer(input) }),
   }
   seed?.(store)
   const engine = new PulseEngine(store, ext, port, limits)
@@ -54,20 +54,17 @@ function fixture(infer: (input: Input) => string | Promise<string>, run: (job: P
   return { dir, store, ext, port, inputs, engine, send, task: (id: string) => store.state.tasks?.find(t => t.inputs?.includes(id) || t.id === id)! }
 }
 
-function nativeTurn(req: RouterTurnRequest, text: string, name?: string, args: Record<string, unknown> = {}) {
-  const id = ToolCallId('decision')
-  return { text, toolCalls: name ? [{ id, name, arguments: args }] : [], message: createAssistantMessage({
-    source: { provider: req.provider, model: req.model }, content: name
-      ? [{ type: 'tool-call', id, name, arguments: JSON.stringify(args) }] : [{ type: 'text', text }],
-  }) }
+async function nativeTurn(req: Parameters<RouterPort['runSession']>[0], text: string, name?: string, args: Record<string, unknown> = {}) {
+  if (name) expect((await req.execute(name, args)).isError).not.toBe(true)
+  return text
 }
 
 it('records every message before inference and isolates ambiguous native replies instead of silently closing both questions', async () => {
   const gate = Promise.withResolvers<void>()
   const { engine, send, task, port, dir } = fixture(() => { throw new Error('unexpected JSON') })
   const calls: string[][] = []
-  port.inferTurn = async req => {
-    const { inbox, claimed } = JSON.parse(req.messages[0]!.content[0]!.text) as Input
+  port.runSession = async req => {
+    const { inbox, claimed } = JSON.parse(req.input) as Input
     calls.push(inbox.map(e => e.text))
     expect(claimed.map(c => c.id)).toEqual(inbox.map(e => e.id))
     if (calls.length === 1) await gate.promise
@@ -87,7 +84,7 @@ it('records every message before inference and isolates ambiguous native replies
   expect(engine.view().entries.filter(e => e.source === 'router').map(e => [e.responseTo, e.text])).toEqual([[a, '回答：仿真进展'], [b, '回答：调研 Orca']])
 })
 
-it('preserves partial dispatch and ignores an unsubstantiated handled list in the JSON path', async () => {
+it('preserves partial dispatch and ignores an unsubstantiated handled list in one native session', async () => {
   const { send, task, inputs, engine } = fixture(({ inbox, evidence, id }) => evidence ? accept(id) : inbox.length > 1
     ? JSON.stringify({ done: true, actions: [start(inbox[0]), reply('已安排第一项')], handled: inbox.map(e => e.id) })
     : plan({ op: 'answer_task', id: inbox[0].id, text: '第二项的回复' }))
@@ -102,16 +99,15 @@ it('preserves partial dispatch and ignores an unsubstantiated handled list in th
 it('never defaults a native dispatch to the whole inbox, even with a natural language receipt', async () => {
   const { port, engine, send, task } = fixture(() => { throw new Error('unexpected JSON') })
   let calls = 0
-  port.inferTurn = async req => {
+  port.runSession = async req => {
     calls++
-    const input = JSON.parse(req.messages[0]!.content[0]!.text) as Input
+    const input = JSON.parse(req.input) as Input
     if (input.evidence) {
       expect(req.tools.map(t => t.name)).toEqual(['accept_task', 'block_task'])
       return nativeTurn(req, '', 'accept_task', { id: input.id, reason: '核对完毕' })
     }
-    if (calls === 1) return nativeTurn(req, '', 'start_thread', { title: 'ambiguous', route: 0 })
-    if (calls === 2) {
-      expect(JSON.stringify(req.messages)).toContain('Specify exact ids')
+    if (calls === 1) {
+      expect(JSON.stringify(await req.execute('start_thread', { title: 'ambiguous', route: 0 }))).toContain('Specify exact ids')
       return nativeTurn(req, '已交给合适的线程处理第一项请求，不影响你继续追问。', 'start_thread', { title: 'first', route: 0, ids: [input.inbox[0].id] })
     }
     return nativeTurn(req, '', 'answer_task', { id: input.inbox[0].id, text: '独立答复' })
@@ -120,7 +116,7 @@ it('never defaults a native dispatch to the whole inbox, even with a natural lan
   await wait(() => expect([task(a).status, engine.view().entries.find(e => e.id === b)?.state]).toEqual(['completed', 'handled']))
   expect(task(a).links).toHaveLength(1); expect(task(b)).toBeUndefined()
   expect(engine.view().threads.map(t => t.title)).toEqual(['first'])
-  expect(calls).toBe(4)
+  expect(calls).toBe(3)
 })
 
 it('counts only available harnesses, queues at twice that number and drains on a limit change or completion', async () => {
@@ -509,15 +505,15 @@ it('offers a stronger model for an inadequate result, preserving plan mode and t
     expect(messages.some(m => m.text.includes('[Prior evidence]'))).toBe(true)
     return '完整结果'
   }, 2)
-  port.inferTurn = async req => {
-    const input = JSON.parse(req.messages[0]!.content[0]!.text)
+  port.runSession = async req => {
+    const input = JSON.parse(req.input)
     if (input.evidence) {
       reviews.push(req.tools.map(t => t.name))
       return input.evidence.length === 1
         ? nativeTurn(req, '', 'reroute_task', { id: input.id, route: 1, reason: '补充缺口' })
         : nativeTurn(req, '', 'accept_task', { id: input.id, reason: '完整结果' })
     }
-    return req.messages.length === 1 ? nativeTurn(req, '', 'start_thread', { ids: [input.inbox[0].id], route: 0, title: '分析', plan: true }) : nativeTurn(req, '已安排')
+    return nativeTurn(req, '已安排', 'start_thread', { ids: [input.inbox[0].id], route: 0, title: '分析', plan: true })
   }
   const id = send('只读分析')
   await wait(() => expect(task(id).status).toBe('completed'))

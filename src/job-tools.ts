@@ -12,6 +12,7 @@
 
 import { executeDshTool } from './shared-tool-catalog.ts'
 import type { ServiceLookup } from './permissions.ts'
+import type { ToolAdmission } from './shared-tool-turn.ts'
 
 /** The curated job tools and the registry tool each one dispatches to. */
 const REGISTRY_TARGET: Readonly<Record<string, string>> = {
@@ -46,6 +47,7 @@ export async function executeSharedJobTool(
     readonly tool: string
     readonly args: unknown
     readonly agent: unknown
+    readonly toolSet?: ToolAdmission
     readonly signal: AbortSignal
     readonly callId: string
   },
@@ -87,6 +89,7 @@ export async function executeSharedJobTool(
     name: target,
     arguments: registryArgs,
     agent: options.agent,
+    ...(options.toolSet === undefined ? {} : { toolSet: options.toolSet }),
     signal: options.signal,
     callId: options.callId,
   })

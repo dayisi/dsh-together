@@ -1,7 +1,7 @@
 /** Orbit binds the Together model menu to Router settings, not a DSH session. */
 import { createContext, useContext, useMemo, useState } from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
-import { isExternalHarness, isHarness } from '../harness-ids.ts'
+import { isExternalHarness, isHarness, isRouterHarness } from '../harness-ids.ts'
 import type { PulseCommand, PulseView } from '../pulse/protocol.ts'
 import { activeStrategy, strategyList } from '../pulse/route-policy.ts'
 import { SharedModelPicker, type PickerCatalog } from './HarnessSelector.tsx'
@@ -42,7 +42,7 @@ export function PulseModelPicker({ t, data, disabled, request }: Props) {
   const groups = useMemo(() => (data.models ?? []).map(group => ({ ...group, models: group.models.map(m => ({
     id: m.id, name: m.name, ...(m.efforts && { reasoning: { efforts: m.efforts, ...(m.defaultEffort && { defaultEffort: m.defaultEffort }) } }),
   })) })), [data.models])
-  const providers = useMemo(() => (data.workers ?? []).flatMap(w => !isExternalHarness(w.id) ? [] : [{
+  const providers = useMemo(() => (data.workers ?? []).flatMap(w => !isExternalHarness(w.id) || !isRouterHarness(w.id) ? [] : [{
     id: w.id, models: w.models.map(m => ({ id: m.id, name: m.name,
       ...(m.efforts && { reasoningEfforts: m.efforts }), ...(m.defaultEffort && { defaultReasoningEffort: m.defaultEffort }),
     })),

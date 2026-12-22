@@ -65,7 +65,13 @@ function answeringChild(
           const reply = (result: object): void => {
             stdout.push(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result })}\n`)
           }
-          if (message.method === 'account/rateLimits/read' && onQuota !== undefined) onQuota(reply)
+          if (message.method === 'skills/list') reply({ data: [{ cwd: '/workspace', skills: [
+            { name: 'review', path: '/workspace/review/SKILL.md', interface: { shortDescription: 'Review\nchanges' } },
+            { name: 'disabled', enabled: false, path: '/workspace/a/SKILL.md' },
+            { name: 'duplicate', path: '/workspace/b/SKILL.md' }, { name: 'duplicate', path: '/workspace/c/SKILL.md' },
+            { name: 'invalid', path: 'relative/SKILL.md' }, { name: 'invalid name', path: '/workspace/d/SKILL.md' },
+          ] }, { cwd: '/another', skills: [{ name: 'secret', path: '/another/secret/SKILL.md' }] }] })
+          else if (message.method === 'account/rateLimits/read' && onQuota !== undefined) onQuota(reply)
           else reply(message.method === 'model/list' ? MODEL_LIST_PAYLOAD : { userAgent: 'fake-app-server' })
         }
       }
@@ -175,6 +181,23 @@ async function withoutElectron(body: () => Promise<void>): Promise<void> {
 }
 
 describe('Codex model probe', () => {
+  it('discovers enabled, unambiguous skills for the selected workspace and account without opening a thread or publishing paths', async () => {
+    const specs: SubprocessSpawnSpec[] = []
+    const requests: WrittenRequest[] = []
+    const exited = Promise.withResolvers<SubprocessOutcome>()
+    const child = { ...answeringChild(requests), done: exited.promise, terminate: () => exited.resolve({ exitCode: 0, signal: null }) }
+    const provider = new CodexManagedProvider(host([child], specs), config({ home: '/tmp/isolated-codex-home' }))
+    try {
+      const rows = [{ name: 'review', description: 'Review changes' }]
+      expect(await Promise.all([provider.listSkills('/workspace'), provider.listSkills('/workspace')])).toEqual([rows, rows])
+      expect(specs).toHaveLength(1)
+      expect(requests.map(req => req.method)).toEqual(['initialize', 'skills/list'])
+      expect(requests[1]?.params).toEqual({ cwds: ['/workspace'] })
+      expect(specs[0]?.cwd).toBe('/workspace')
+      expect(specs[0]?.env?.CODEX_HOME).toBe('/tmp/isolated-codex-home')
+    } finally { await provider.dispose() }
+  })
+
   it('rejects a host profile switch when the app server uses a separate home', async () => {
     const provider = new CodexManagedProvider(host([], []), config({ home: '/isolated/codex' }))
     await expect(provider.prepareAccountSwitch()).rejects.toThrow('HARNESS_CUSTOM_HOME')

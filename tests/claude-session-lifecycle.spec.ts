@@ -57,8 +57,8 @@ afterEach(async () => {
 function fixture(modelOverrides?: Record<string, string>, selection?: () => ClaudeRuntime) {
   const ctx = new Context()
   const session = testSession('/tmp', 'claude-lifecycle')
-  const followups = new Pipe<Parameters<HarnessTurnRequest['agent']['followup']>[0]>()
-  const followup = vi.fn((message: Parameters<HarnessTurnRequest['agent']['followup']>[0]) => { followups.push(message) })
+  const followups = new Pipe<Parameters<NonNullable<HarnessTurnRequest['agent']>['followup']>[0]>()
+  const followup = vi.fn((message: Parameters<NonNullable<HarnessTurnRequest['agent']>['followup']>[0]) => { followups.push(message) })
   const progress = new Pipe<string>()
   const outcomes = new Pipe<JobOutcome>()
   ctx.provide('jobs', { start: (spec: JobSpec) => {
@@ -88,6 +88,8 @@ function fixture(modelOverrides?: Record<string, string>, selection?: () => Clau
     readonly close: ReturnType<typeof vi.fn>
     readonly inputEnded: () => boolean
   }>()
+  const supportedCommands = vi.fn(async () => [{ name: 'review', description: 'Review', argumentHint: '<path>' },
+    { name: 'exit', description: 'Terminal only', argumentHint: '' }])
   let queryCount = 0
   sdk.create = request => {
     queryCount += 1
@@ -101,7 +103,7 @@ function fixture(modelOverrides?: Record<string, string>, selection?: () => Clau
     })()
     const close = vi.fn(() => output.close())
     calls.push({ request, output, prompts, done, close, inputEnded: () => inputEnded })
-    return { [Symbol.asyncIterator]: () => output, close }
+    return { [Symbol.asyncIterator]: () => output, supportedCommands, close }
   }
   const provider = new ClaudeManagedProvider(ctx, {
     models: [], env: {}, disposeGraceMs: 1_000,
@@ -115,7 +117,7 @@ function fixture(modelOverrides?: Record<string, string>, selection?: () => Clau
     interaction: { approve: async () => true, ask: async () => ({ selected: [] }) },
     emit: () => {}, steering: () => {}, ...overrides,
   })
-  return { provider, children, session, turn, calls, followups, followup, progress, outcomes, removed, queryCount: () => queryCount }
+  return { provider, children, session, turn, supportedCommands, calls, followups, followup, progress, outcomes, removed, queryCount: () => queryCount }
 }
 
 function result(text = 'done'): SDKMessage {
@@ -136,6 +138,39 @@ async function value<T>(pipe: Pipe<T>): Promise<T> {
 }
 
 describe('Claude native session lifecycle', () => {
+  it('fetches Claude commands from a control-only query, without user input or tools', async () => {
+    const f = fixture()
+    const pending = f.provider.listCommands('/tmp/project', new AbortController().signal)
+    const q = await value(f.calls)
+    expect(await pending).toEqual([{ name: 'review', description: 'Review', hint: '<path>' }])
+    expect(q.request.options).toMatchObject({ cwd: '/tmp/project', tools: [], persistSession: false, strictMcpConfig: true })
+    await q.done
+    expect((await q.prompts.next()).done).toBe(true)
+    expect(q.close).toHaveBeenCalledOnce()
+  })
+
+  it.each([true, false])('verifies a preview against the active Claude connection before yielding input; available=%s', async available => {
+    const f = fixture()
+    const ready = Promise.withResolvers<{ name: string; description: string; argumentHint: string }[]>()
+    f.supportedCommands.mockReturnValueOnce(ready.promise)
+    const onMessage = vi.fn()
+    const running = f.provider.runTurn(f.turn({ model: 'deepseek-v4.1-flash', nativeCommand: 'review', prompt: '/review src', onMessage }))
+    const q = await value(f.calls)
+    expect(onMessage).not.toHaveBeenCalled()
+    ready.resolve(available ? [{ name: 'review', description: 'Review', argumentHint: '' }] : [])
+    if (available) {
+      await value(q.prompts)
+      expect(onMessage).toHaveBeenCalledExactlyOnceWith(['/review src'], [])
+      q.output.push(result())
+      await running
+    } else {
+      await expect(running).rejects.toThrow('no longer advertises')
+      await q.done
+      expect((await q.prompts.next()).done).toBe(true)
+      expect(onMessage).not.toHaveBeenCalled()
+    }
+  })
+
   it('replaces the SDK slash menu on change without exposing terminal-only commands', async () => {
     const f = fixture()
     const onCommands = vi.fn()
@@ -143,15 +178,15 @@ describe('Claude native session lifecycle', () => {
     const q = await value(f.calls)
     await value(q.prompts)
     q.output.push({ type: 'system', subtype: 'init', session_id: 'native-session', model: 'deepseek-v4.1-flash',
-      slash_commands: ['review', 'local'], terminal_slash_commands: ['local'] } as SDKMessage)
+      slash_commands: ['review', 'local'], terminal_slash_commands: ['local'], skills: ['review', 'fix', 'local'] } as SDKMessage)
     q.output.push({ type: 'system', subtype: 'commands_changed', session_id: 'native-session', uuid: 'update', commands: [
       { name: 'local', description: 'Local only', argumentHint: '' },
       { name: 'fix', description: 'Fix files', argumentHint: '<file>' },
     ] } as SDKMessage)
     q.output.push(result())
     const settled = await running
-    expect(onCommands.mock.calls[0]).toEqual(['native-session', [{ name: 'review', description: '/review' }]])
-    expect(settled.binding.commands).toEqual([{ name: 'fix', description: 'Fix files', hint: '<file>' }])
+    expect(onCommands.mock.calls[0]).toEqual(['native-session', [{ name: 'review', kind: 'skill', description: '/review' }]])
+    expect(settled.binding.commands).toEqual([{ name: 'fix', kind: 'skill', description: 'Fix files', hint: '<file>' }])
   })
 
   it('forwards a gateway capability mapping without changing the selected model or system append', async () => {
@@ -351,10 +386,10 @@ describe('Claude native session lifecycle', () => {
         toolUseID: 'parent-agent', requestId: 'parent-permission', signal: new AbortController().signal,
       })
       const childFrame = { type: 'assistant', uuid: 'child-call', session_id: 'native-session', parent_tool_use_id: 'parent-agent',
-        message: { content: [{ type: 'tool_use', id: 'child-read', name: 'Read', input: { file_path: '/tmp/source.ts' } }] },
+        message: { content: [{ type: 'tool_use', id: 'child-read', name: 'Read', input: { file_path: '/var/outside/source.ts' } }] },
       } as SDKMessage
       if (order === 'frame-first') { q.output.push(childFrame); await vi.waitFor(() => expect([...f.children.values()][0]?.snapshotEvents().some(event => event.type === 'tool/call')).toBe(true)) }
-      await expect(canUseTool('Read', { file_path: '/tmp/source.ts' }, {
+      await expect(canUseTool('Read', { file_path: '/var/outside/source.ts' }, {
         toolUseID: 'child-read', agentID: 'child-agent', requestId: 'child-permission', signal: new AbortController().signal,
       })).resolves.toMatchObject({ behavior: 'allow', toolUseID: 'child-read' })
       if (order === 'permission-first') { q.output.push(childFrame); await vi.waitFor(() => expect([...f.children.values()][0]?.snapshotEvents().some(event => event.type === 'tool/call')).toBe(true)) }
@@ -431,17 +466,17 @@ describe('Claude native session lifecycle', () => {
       emit: event => events.push(event), interaction: { approve, ask: async () => ({ selected: [] }) },
     }))
     const q = await value(f.calls)
-    const decision = await q.request.options.canUseTool!('Write', { file_path: '/tmp/x', content: 'y' }, {
+    const decision = await q.request.options.canUseTool!('Write', { file_path: '/var/outside/x', content: 'y' }, {
       toolUseID: 'child-write', agentID: 'child-agent', requestId: 'child-permission', title: 'Write a file', signal: new AbortController().signal,
     })
     const permissionEvents = [...events]
     q.output.push(result())
     await running
     expect(decision).toEqual(allowed
-      ? { behavior: 'allow', updatedInput: { file_path: '/tmp/x', content: 'y' }, toolUseID: 'child-write' }
+      ? { behavior: 'allow', updatedInput: { file_path: '/var/outside/x', content: 'y' }, toolUseID: 'child-write' }
       : { behavior: 'deny', message: 'Rejected by the DeepSeek Harness approval policy.', toolUseID: 'child-write' })
     expect(approve).toHaveBeenCalledWith({
-      nativeCallId: 'child-write', toolName: 'Write', arguments: { file_path: '/tmp/x', content: 'y' },
+      nativeCallId: 'child-write', toolName: 'Write', arguments: { file_path: '/var/outside/x', content: 'y' },
       reason: 'Write a file', signal: expect.any(AbortSignal),
     })
     expect(permissionEvents).toEqual([])
@@ -527,7 +562,7 @@ describe('Claude native session lifecycle', () => {
     q.output.push({ type: 'user', uuid: 'background-input', session_id: 'native-session', parent_tool_use_id: null,
       message: { role: 'user', content: notification } })
 
-    const permission = q.request.options.canUseTool!('Write', { file_path: '/tmp/x' }, {
+    const permission = q.request.options.canUseTool!('Write', { file_path: '/var/outside/x' }, {
       toolUseID: 'later-write', signal: new AbortController().signal,
     })
     const wake = await value(f.followups)
@@ -546,7 +581,7 @@ describe('Claude native session lifecycle', () => {
     expect(oldApproval).not.toHaveBeenCalled()
     q.output.push(result('background done'))
     await next
-    expect(events).toContainEqual({ type: 'tool-started', id: 'later-write', name: 'Write', arguments: { file_path: '/tmp/x' } })
+    expect(events).toContainEqual({ type: 'tool-started', id: 'later-write', name: 'Write', arguments: { file_path: '/var/outside/x' } })
     expect(events).toContainEqual(expect.objectContaining({ type: 'native-notice', text: notification, modelInput: true }))
     expect(oldEvents).toHaveLength(oldCount)
     expect(f.queryCount()).toBe(1)
@@ -815,4 +850,26 @@ describe('Claude native session lifecycle', () => {
     expect(f.queryCount()).toBe(2)
     expect(q1.close).toHaveBeenCalledOnce()
   })
+})
+
+it('starts Orbit in Claude with no built-ins, ambient configuration or transcript reuse', async () => {
+  const f = fixture()
+  const running = f.provider.runTurn(f.turn({ agent: undefined, model: 'deepseek-v4.1-flash', unifiedPrompt: 'Orbit only',
+    allowSubagents: false, permission: { sandbox: 'read-only', approval: 'never', network: false, autoApprove: false },
+    orbit: { tools: [{ name: 'find', description: 'find', parameters: { type: 'object' } }], execute: vi.fn(),
+      endpoint: { name: 'orbit', url: 'http://127.0.0.1:9999/mcp', headers: [{ name: 'Authorization', value: 'Bearer test' }] } } }))
+  const q = await value(f.calls)
+  await value(q.prompts)
+  const { options } = q.request
+  expect(options).toMatchObject({ tools: [], allowedTools: ['mcp__orbit__find'], persistSession: false, settingSources: [],
+    strictMcpConfig: true, systemPrompt: 'Orbit only', mcpServers: { orbit: { type: 'http', headers: { Authorization: 'Bearer test' } } } })
+  expect(Object.keys(options.mcpServers!)).toEqual(['orbit'])
+  for (const name of ['Bash', 'Agent', 'mcp__other__find', 'mcp__orbit__find']) {
+    const result = await options.canUseTool!(name, {}, { toolUseID: name, signal: new AbortController().signal })
+    expect(result.behavior).toBe(name === 'mcp__orbit__find' ? 'allow' : 'deny')
+  }
+  q.output.push(result())
+  await expect(running).resolves.toMatchObject({ status: 'completed' })
+  await f.provider.closeSession(f.session.id)
+  expect(f.followup).not.toHaveBeenCalled()
 })

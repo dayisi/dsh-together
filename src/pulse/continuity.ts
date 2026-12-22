@@ -1,7 +1,6 @@
 /** Bounded, ledger-derived working set shared by native and external Orbit turns. */
-import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import { taskInputs } from './tasks.ts'
-import type { Action, Ledger, PulseEntry } from './protocol.ts'
+import type { Ledger, PulseEntry } from './protocol.ts'
 
 export const coordination = `You are Together Orbit, a dispatcher, NOT the person doing the work. Your first decision is WHO handles each new goal. On a clear request, dispatch on the FIRST step. Send corrections to the relevant existing thread. Do not investigate, read files, browse, write code, solve problems, draft deliverables or give substantive explanations yourself. This includes questions, recommendations, research and planning: assign one responsible Worker immediately, with plan:true for analysis-only requests. Let that Worker investigate and plan. A request to plan is not permission to edit. Use a non-repository workspace silently for general work. If the relevant workspace truly cannot be inferred, ask one question. Never invent a workspace, route or permission. Respect prohibitions on delegation and tools.
 Answer directly only for greetings, necessary clarification, coordination, existing status and Orbit's own controls. Acknowledge dispatched work in one short sentence, no proposed solution. Look up only missing routing information. Never call a native CLI, shell, web, file or independent agent tool. Use only the actions defined for this turn.
@@ -41,25 +40,4 @@ export function packContext(input: { projects: object[]; notes: Ledger['notes'];
   }
   if (text.length > max) throw new Error('Router context limit reached; split this request')
   return text
-}
-
-/** Preserve the inbox and entire recent assistant/tool groups. Never orphan a tool result. */
-export function windowMessages(messages: RequestMessage[], staged: readonly Action[]) {
-  if (messages.length < 2) return false
-  const size = (m: RequestMessage) => JSON.stringify(m).length
-  let budget = 80_000 - size(messages[0]!) - 2_000
-  let keep = messages.length
-  for (let i = messages.length - 1; i > 0; i--) {
-    budget -= size(messages[i]!)
-    if (budget < 0) break
-    if (messages[i]!.role !== 'tool') keep = i
-  }
-  if (keep === 1) return false
-  const saved = staged.map(a => ({ op: a.op, ...('ids' in a && { ids: a.ids }), ...('id' in a && { id: a.id }) }))
-  const text = JSON.stringify({ historyTrimmed: true, staged: saved.slice(-12), count: saved.length,
-    instruction: keep === messages.length
-      ? 'Latest tool group exceeded the window. Do not repeat staged actions. Ask for narrower data or dispatch a Worker.'
-      : 'Earlier tool rounds omitted. Do not repeat staged actions. Use recent results to finalize.' })
-  messages.splice(1, keep - 1, { role: 'user', content: [{ type: 'text', text }] })
-  return true
 }

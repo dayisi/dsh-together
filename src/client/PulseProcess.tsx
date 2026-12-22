@@ -49,6 +49,16 @@ function previewLine(text: string, streaming: boolean): string {
 
 type StepItem = PulseLiveStep | PulseProcessStep
 
+function stepLabel(label: string, t: Translate) {
+  switch (label) {
+    case 'read_route_catalog': return t('orbit.readCatalog')
+    case 'research_model': return t('orbit.researchModel')
+    case 'request_recommendations': return t('orbit.requestRecommendations')
+    case 'recommend_routes': return t('orbit.recommendRoutes')
+    default: return label
+  }
+}
+
 interface ProcessProps {
   t: Translate
   running: boolean
@@ -110,7 +120,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     if (running) {
       const dur = elapsed ? formatDuration(elapsed) : ''
       if (activeTool) {
-        const base = t('pulse.toolRunning').replace('{name}', activeTool.label)
+        const base = t('pulse.toolRunning').replace('{name}', stepLabel(activeTool.label, t))
         return dur ? `${base} · ${dur}` : base
       }
       if (phase === 'preparing' || phase === 'starting') return t('pulse.preparing')
@@ -136,9 +146,9 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     const line = previewLine(reasoning, running)
     if (line) return line
     const lastStep = steps[steps.length - 1]
-    if (lastStep) return lastStep.detail ? `${lastStep.label} · ${lastStep.detail}` : lastStep.label
+    if (lastStep) return [stepLabel(lastStep.label, t), lastStep.detail].filter(Boolean).join(' · ')
     return ''
-  }, [expanded, activeTool, reasoning, running, steps])
+  }, [expanded, activeTool, reasoning, running, steps, t])
 
   const metaTag = useMemo(() => {
     const parts: string[] = []
@@ -161,7 +171,14 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
         onClick={() => hasBody && setExpanded(v => !v)}
       >
         <span className={css.processLead} aria-hidden="true">
-          {running ? <IconLoadingOutlineRegular size={14} className={css.spinIcon} /> : <IconThinkOutlineRegular size={14} />}
+          <span className={css.processLeadIdle}>
+            {running ? <IconLoadingOutlineRegular size={14} className={css.spinIcon} /> : <IconThinkOutlineRegular size={14} />}
+          </span>
+          {hasBody && (
+            <span className={css.processLeadHover}>
+              <IconChevronDownOutlineRegular size={13} className={css.processChevronInline} data-open={expanded || undefined} />
+            </span>
+          )}
         </span>
         <span className={css.processTitle}>{headline}</span>
         {collapsedSummary && (
@@ -186,21 +203,21 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
                 <li key={step.id} className={css.stepItem} data-state={step.state}>
                   <span className={css.stepStateIcon} aria-hidden="true">
                     {step.state === 'running' ? (
-                      <IconLoadingOutlineRegular size={12} className={css.spinIcon} />
+                      <IconLoadingOutlineRegular size={11} className={css.spinIcon} />
                     ) : step.state === 'error' ? (
-                      <IconCloseOutlineRegular size={12} />
+                      <IconCloseOutlineRegular size={11} />
                     ) : step.kind === 'project' ? (
-                      <IconFolderOpenRegular size={12} />
+                      <IconFolderOpenRegular size={11} />
                     ) : step.kind === 'find' || step.kind === 'models' || step.kind === 'inspect' || step.kind === 'research' ? (
-                      <IconSearchOutlineRegular size={12} />
+                      <IconSearchOutlineRegular size={11} />
                     ) : step.kind === 'steer' ? (
-                      <IconBranchOutlineRegular size={12} />
+                      <IconBranchOutlineRegular size={11} />
                     ) : (
-                      <IconCheckOutlineRegular size={12} />
+                      <IconCheckOutlineRegular size={11} />
                     )}
                   </span>
-                  <span className={css.stepLabel}>{step.label}</span>
-                  {step.detail && <span className={css.stepDetail}>{step.detail}</span>}
+                  <span className={css.stepLabel} title={step.label}>{stepLabel(step.label, t)}</span>
+                  {step.detail && <span className={css.stepDetail} title={step.detail}>{step.detail}</span>}
                 </li>
               ))}
             </ol>

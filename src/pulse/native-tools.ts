@@ -239,18 +239,16 @@ const USER_MUTATION_TOOLS: readonly ToolSchema[] = [
   },
 ]
 
-/** The final decision may dispatch authorized work, but cannot start another lookup. */
+/** Only user events may change settings or start unrelated work. */
 export function buildRouterToolSchemas(options: {
   readonly mode: 'user' | 'worker_ask' | 'notify'
-  readonly allowReads: boolean
   readonly workerFeedback?: boolean
   readonly allowControls?: boolean
 }): ToolSchema[] {
-  const reads = options.allowReads ? READ_TOOLS : []
-  if (options.mode === 'notify') return options.workerFeedback ? [...reads, FOCUS_TOOL] : [...reads]
-  if (options.mode === 'worker_ask') return [...reads, FOCUS_TOOL, ...WORKER_ASK_MUTATION_TOOLS]
-  const controls = options.allowControls === false ? [] : [...(options.allowReads ? [readConfigTool] : []), ...controlTools]
-  return [...USER_MUTATION_TOOLS.filter(t => options.allowControls !== false || t.name !== 'update_model_info'), FOCUS_TOOL, ...reads, ...(options.allowReads ? [RECALL_TOOL] : []), ...controls]
+  if (options.mode === 'notify') return options.workerFeedback ? [...READ_TOOLS, FOCUS_TOOL] : [...READ_TOOLS]
+  if (options.mode === 'worker_ask') return [...READ_TOOLS, FOCUS_TOOL, ...WORKER_ASK_MUTATION_TOOLS]
+  const controls = options.allowControls === false ? [] : [readConfigTool, ...controlTools]
+  return [...USER_MUTATION_TOOLS.filter(t => options.allowControls !== false || t.name !== 'update_model_info'), FOCUS_TOOL, ...READ_TOOLS, RECALL_TOOL, ...controls]
 }
 
 /** Compact a route hint for initial prompt injection so the shortlist stays lean and fast. */

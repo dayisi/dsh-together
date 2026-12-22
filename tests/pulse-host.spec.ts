@@ -303,11 +303,11 @@ it('defaults router to DSH first available model, supports external harness rout
         name: 'Codex',
         transport: 'managed-cli',
         capabilities: [],
-        defaultModel: 'gpt-6.3-astra',
+        defaultModel: 'gpt-5.6-luna',
         models: [
           {
-            id: 'gpt-6.3-astra',
-            name: 'GPT-6.3 Astra',
+            id: 'gpt-5.6-luna',
+            name: 'GPT-5.6 Luna',
             reasoningEfforts: [
               { id: 'low', name: 'Low' },
               { id: 'high', name: 'High' },
@@ -319,12 +319,12 @@ it('defaults router to DSH first available model, supports external harness rout
       async runTurn(request) {
         turnRequests.push(request)
         request.emit({ type: 'assistant-delta', id: 'r1', channel: 'reasoning', text: 'checking projects...' })
-        request.emit({ type: 'assistant-delta', id: 'm1', text: '{"actions":[{"op":"reply","text":"hello from codex"}],"done":true}' })
+        request.emit({ type: 'assistant-delta', id: 'm1', text: 'hello from codex' })
         request.emit({
           type: 'assistant',
           id: 'm1',
           phase: 'final',
-          content: [{ type: 'text', text: '{"actions":[{"op":"reply","text":"hello from codex"}],"done":true}' }],
+          content: [{ type: 'text', text: 'hello from codex' }],
         })
         return { binding: { harness: 'codex', nativeSessionId: 'codex-native-1' }, status: 'completed' }
       },
@@ -334,7 +334,7 @@ it('defaults router to DSH first available model, supports external harness rout
     }
 
     let dshModels: Array<{ id: string; name: string }> = [
-      { id: 'first-dsh-model', name: 'First DSH Model' },
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
       { id: 'second-dsh-model', name: 'Second DSH Model' },
     ]
     const ctx = {
@@ -364,28 +364,33 @@ it('defaults router to DSH first available model, supports external harness rout
     const defaultPrepared = await port.prepare(undefined, {})
     expect(defaultPrepared.harness).toBe('dsh')
     expect(defaultPrepared.provider).toBe('p-one')
-    expect(defaultPrepared.model).toBe('first-dsh-model')
+    expect(defaultPrepared.model).toBe('deepseek-v4.1-flash')
     const codexWorker = defaultPrepared.workers?.find(w => w.id === 'codex')
     expect(codexWorker?.models[0]?.efforts?.map(e => e.id)).toEqual(['low', 'high'])
     expect(codexWorker?.models[0]?.defaultEffort).toBe('low')
 
     // 2. Explicit external harness router selection + read-only runTurn streaming + session cleanup
-    const codexPrepared = await port.prepare({ harness: 'codex', model: 'gpt-6.3-astra', effort: 'high' }, {})
+    const codexPrepared = await port.prepare({ harness: 'codex', model: 'gpt-5.6-luna', effort: 'high' }, {})
     expect(codexPrepared.harness).toBe('codex')
     expect(codexPrepared.provider).toBe('')
-    expect(codexPrepared.model).toBe('gpt-6.3-astra')
+    expect(codexPrepared.model).toBe('gpt-5.6-luna')
     expect(codexPrepared.effort).toBe('high')
 
     const streamed: Array<{ type: string; text: string }> = []
-    const raw = await port.infer('', 'gpt-6.3-astra', 'SYSTEM_POLICY', '{"inbox":[]}', new AbortController().signal, {
+    const raw = await port.runSession({ provider: '', model: 'gpt-5.6-luna', system: 'SYSTEM_POLICY', input: '{"inbox":[]}', signal: new AbortController().signal,
+      tools: [], execute: vi.fn(),
       harness: 'codex',
       effort: 'high',
       onStream: delta => streamed.push(delta),
     })
-    expect(raw).toContain('hello from codex')
+    expect(raw).toBe('hello from codex')
+    await expect(port.prepare({ harness: 'cursor' }, {})).rejects.toThrow('Isolated Router session unavailable')
+    expect(turnRequests[0]?.orbit?.tools).toEqual([])
+    expect(turnRequests[0]?.agent).toBeUndefined()
+    expect(turnRequests[0]?.binding).toBeUndefined()
     expect(streamed).toEqual([
       { type: 'reasoning', text: 'checking projects...' },
-      { type: 'text', text: '{"actions":[{"op":"reply","text":"hello from codex"}],"done":true}' },
+      { type: 'text', text: 'hello from codex' },
     ])
     expect(turnRequests).toHaveLength(1)
     expect(turnRequests[0]?.mode).toBe('default')
@@ -406,13 +411,13 @@ it('defaults router to DSH first available model, supports external harness rout
     const { port: fallbackPort } = createPulseHost(ctx as never, runtime as never, catalog, async () => ['codex'], root)
     const fallbackPrepared = await fallbackPort.prepare(undefined, {})
     expect(fallbackPrepared.harness).toBe('codex')
-    expect(fallbackPrepared.model).toBe('gpt-6.3-astra')
+    expect(fallbackPrepared.model).toBe('gpt-5.6-luna')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-it('reads workspace recentFiles and LOG.md fallback, enforces readFile jail/secret guards, prefers snappy default effort, and streams inferTurn via BlockAssembler', async () => {
+it('reads workspace recentFiles and LOG.md fallback, enforces readFile jail/secret guards, preserves the declared default effort', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pulse-host-native-'))
   const ws = join(root, 'ultrasound-wm')
   const outsideFile = join(root, 'outside-secret.txt')
@@ -449,8 +454,6 @@ it('reads workspace recentFiles and LOG.md fallback, enforces readFile jail/secr
     expect(secretRead.error).toMatch(/sensitive/iu)
     expect(secretRead.content).toBeUndefined()
 
-    // Host inferTurn + snappy auto-default effort (prefers medium over heavy high default)
-    const streamCalls: unknown[] = []
     const ctx = {
       on: vi.fn(() => () => {}),
       inject: vi.fn(() => () => {}),
@@ -472,13 +475,6 @@ it('reads workspace recentFiles and LOG.md fallback, enforces readFile jail/secr
                 defaultEffort: 'high',
               },
             }),
-            async *stream(opts: unknown) {
-              streamCalls.push(opts)
-              yield { type: 'reasoning-delta', index: 0, text: 'Inspecting workspace files...' }
-              yield { type: 'tool-call-delta', index: 1, id: 'call_1', name: 'read_project_file', argumentsDelta: '{"project":"ws-wm","path":"LOG.md"}' }
-              yield { type: 'text-delta', index: 2, text: 'Checking LOG.md' }
-              yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { provider: 'deepseek', opaque: 'rk-1' } }
-            },
           }
         }
         if (name === 'workspaceRegistry') return { list: () => [] }
@@ -490,34 +486,11 @@ it('reads workspace recentFiles and LOG.md fallback, enforces readFile jail/secr
     const { port } = createPulseHost(ctx as never, runtime as never, catalog, async () => [], root)
 
     const prepared = await port.prepare(undefined, {})
-    expect(prepared.effort).toBe('medium')
+    expect(prepared.effort).toBe('high')
 
     const explicitHigh = await port.prepare({ harness: 'dsh', provider: 'deepseek-official', model: 'deepseek-v4.1-flash', effort: 'high' }, {})
     expect(explicitHigh.effort).toBe('high')
 
-    const deltas: unknown[] = []
-    const turn = await port.inferTurn!({
-      provider: 'deepseek-official',
-      model: 'deepseek-v4.1-flash',
-      system: 'SYS',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      tools: [{ name: 'read_project_file', description: 'read', parameters: { type: 'object', properties: {} } }],
-      signal: new AbortController().signal,
-      effort: 'medium',
-      onStream: d => deltas.push(d),
-    })
-
-    expect(streamCalls).toHaveLength(1)
-    expect(turn.text).toBe('Checking LOG.md')
-    expect(turn.toolCalls).toEqual([
-      { id: 'call_1', name: 'read_project_file', arguments: { project: 'ws-wm', path: 'LOG.md' } },
-    ])
-    expect(turn.message.source.replayState).toEqual({ provider: 'deepseek', opaque: 'rk-1' })
-    expect(deltas).toEqual([
-      { type: 'reasoning', text: 'Inspecting workspace files...' },
-      { type: 'tool-call', id: 'call_1', name: 'read_project_file' },
-      { type: 'text', text: 'Checking LOG.md' },
-    ])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -553,38 +526,19 @@ it('shares exact scoring with the routing preview and removes excluded workers f
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-it('uses completed text blocks for evaluation and distinguishes stream failures without exposing provider text', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'orbit-evaluation-'))
+it('returns only completed empty external replies to callers that can recover from them', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orbit-empty-'))
   try {
-    const model = 'deepseek-v4.1-flash'
-    const calls: object[] = []
-    let frames: object[] = []
-    const llm = { async *stream(input: object) { calls.push(input); yield* frames } }
-    const ctx = { get: (name: string) => name === 'llm' ? llm : undefined, on: vi.fn(), logger: { debug: vi.fn() } }
-    const { port } = createPulseHost(ctx as never, { provider: () => undefined } as never, new HarnessCatalog(join(root, 'catalogs')), async () => [], root)
-    const infer = () => port.infer('deepseek-official', model, 'Calibrate', '{}', new AbortController().signal, { effort: 'high', evaluation: true })
-    const stop = { type: 'finish', reason: { kind: 'stop' } }
-    const reasoning = { type: 'reasoning-delta', index: 0, text: 'not public' }
-    const final = { type: 'block-end', index: 1, block: { type: 'text', text: '[[0,[88,77,66]]]' } }
-    frames = [reasoning, final, stop]
-    expect(await infer()).toBe(final.block.text)
-    expect(calls[0]).toMatchObject({ model, reasoningEffort: 'high', maxTokens: 8192 })
-    expect(calls[0]).not.toHaveProperty('tools')
-    frames = [reasoning, { type: 'text-delta', index: 1, text: '[[' }, final, stop]
-    expect(await infer()).toBe(final.block.text)
-    frames = [reasoning, stop]
-    await expect(infer()).rejects.toMatchObject({ kind: 'reasoning' })
-    frames = [stop]
-    await expect(infer()).rejects.toMatchObject({ kind: 'empty' })
-    frames = [final]
-    await expect(infer()).rejects.toMatchObject({ kind: 'stream' })
-    frames = [reasoning, { type: 'finish', reason: { kind: 'max-tokens' } }]
-    await expect(infer()).rejects.toMatchObject({ kind: 'truncated' })
-    for (const [status, kind] of [[429, 'limited'], [403, 'denied'], [504, 'timeout'], [503, 'provider']] as const) {
-      frames = [{ type: 'finish', reason: { kind: 'error', failure: { code: 'untrusted', message: 'not public', status } } }]
-      await expect(infer()).rejects.toMatchObject({ kind, status, message: kind })
-    }
-    frames = [{ type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'not public' } } }]
-    await expect(infer()).rejects.toMatchObject({ kind: 'aborted' })
+    let status: 'completed' | 'interrupted' = 'completed'
+    const provider = { runTurn: async () => ({ status }), closeSession: vi.fn(async (_id: string) => {}) }
+    const ctx = { get: () => undefined, on: vi.fn(), logger: { debug: vi.fn() } }
+    const { port } = createPulseHost(ctx as never, { provider: () => provider } as never, new HarnessCatalog(join(root, 'catalogs')), async () => ['codex'], root)
+    const run = () => port.runSession({ provider: '', model: 'gpt-5.6-luna', system: 'Orbit', input: '{}', signal: new AbortController().signal,
+      harness: 'codex', tools: [], execute: vi.fn() })
+    await expect(run()).resolves.toBe('')
+    status = 'interrupted'
+    await expect(run()).rejects.toThrow('interrupted')
+    expect(provider.closeSession).toHaveBeenCalledTimes(2)
+    expect(new Set(provider.closeSession.mock.calls.map(args => args[0])).size).toBe(2)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

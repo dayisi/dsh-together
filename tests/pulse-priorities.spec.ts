@@ -1,9 +1,9 @@
+import { scriptedSession } from './pulse-native-fixture.ts'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createAssistantMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { dutyChoices, validateDuty } from '../src/pulse/duties.ts'
 import { PulseEngine, type RouterPort } from '../src/pulse/engine.ts'
 import { PulseExtensions } from '../src/pulse/extensions.ts'
@@ -21,18 +21,26 @@ const metrics = ['epoch-eci', 'arena-web', 'arena-agent', 'arena-text'] as const
 const clean: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
 const wait = (test: () => void) => vi.waitFor(test, { timeout: 1500, interval: 10 })
-function setup(dir?: string, steps = 3) {
+function setup(dir?: string) {
   const root = dir ?? mkdtempSync(join(tmpdir(), 'pulse-policy-'))
   const store = openPulseStore(root)
   const ext = new PulseExtensions()
   const list = [dsh, codex, claude] as PulseRoute[]
   const levels = new Map<string, string[]>()
-  const rank = vi.fn(async (request: { criteria?: string; rows: { i: number; worker: string; efforts?: string[] }[]; duties: { name: string; description: string }[] }) =>
-    JSON.stringify(request.rows.map(r => [r.i, ...request.duties.map(({ name }) => {
-      const first = name === 'Routine work' ? 'dsh' : name === 'Software development' ? 'codex' : 'claude'
-      return [r.worker === 'codex' ? 95 : 70, r.worker === first ? 93 : 65, r.worker === 'dsh' ? 89 : 60,
-        ...(!r.efforts ? [] : [r.efforts.at(-1), name === 'Software development' ? r.efforts.at(-1) : r.efforts[0], r.efforts[0]])]
-    })])))
+  type Model = { route: string; worker: string; canonical?: string; efforts?: string[] }
+  type Role = { name: string; description: string; ref: string; modes: string[] }
+  const rank = vi.fn(async (request: { catalogDate: string; criteria: string; rows: Model[]; duties: Role[]; web?: object }) => {
+    const recommendations = request.duties.map(({ name, ref, modes }) => {
+      const balanced = name === 'Routine work' ? 'dsh' : name === 'Software development' ? 'codex' : 'claude'
+      return { duty: ref, ...Object.fromEntries(modes.map(mode => {
+        const first = mode === 'smart' ? 'codex' : mode === 'efficient' ? 'dsh' : balanced
+        const high = mode === 'smart' || (mode === 'balanced' && name === 'Software development')
+        const ordered = [...request.rows].sort((a, b) => Number(b.worker === first) - Number(a.worker === first))
+        return [mode, ordered.map(r => r.efforts ? `${r.route}:${r.efforts.at(high ? -1 : 0)}` : r.route)]
+      })) }
+    })
+    return JSON.stringify({ done: true, actions: [{ op: 'recommend_routes', recommendations }, { op: 'reply', text: '按职责推荐' }] })
+  })
   const web = vi.fn(async (_model: string, _query?: string) => ({ available: true, summary: 'Public references',
     sources: [{ title: 'Benchmark', url: 'https://example.org/bench', snippet: 'rank' }, { url: 'javascript:void(0)' }] }))
   const inputs: string[] = []
@@ -50,15 +58,23 @@ function setup(dir?: string, steps = 3) {
       return { provider: 'private-gateway', model: flash, routes, hints: routes.map((r, i) => ({ ...r, i })),
         priorityCatalog: { candidates, catalogDate: '2026-12-08T12:00:00Z' } }
     },
-    async infer(_provider, model, system, raw) {
+    runSession: scriptedSession(async (raw, { model, system }) => {
       expect(model).toBe(flash)
-      if (system.startsWith('Calibrate')) return rank(JSON.parse(raw))
+      const input = JSON.parse(raw)
+      if (input.inbox[0]?.source === 'system') {
+        expect(system).toContain('recommend_routes')
+        const rows: Model[] = input.models.items
+        const actions = rows.filter(r => r.canonical).map(r => ({ op: 'research_model', route: r.route }))
+        if (actions.length && !input.results.length) return JSON.stringify({ done: false, actions })
+        return rank({ rows, duties: input.duties.items, web: input.results.find((r: { available: boolean }) => r.available),
+          criteria: input.inbox[0].text, catalogDate: input.catalogDate })
+      }
       inputs.push(raw)
       return JSON.stringify({ done: true, actions: [{ op: 'reply', text: '已收到' }] })
-    },
+    }),
   }
   ext.registerTrigger({ id: 'user', description: 'user' })
-  const engine = new PulseEngine(store, ext, port, { workers: 1, steps, batchMs: 2, timeoutMs: 2000 })
+  const engine = new PulseEngine(store, ext, port, { workers: 1, batchMs: 2, timeoutMs: 2000 })
   clean.push(async () => { await engine.dispose(); if (!dir) rmSync(root, { recursive: true, force: true }) })
   const ready = async () => {
     await engine.routing(true)
@@ -72,7 +88,9 @@ function setup(dir?: string, steps = 3) {
   return { root, engine, store, port, ext, list, web, rank, inputs, ready, edit, levels }
 }
 
-it('separates calibration from chat, shares one in-flight ranking, and reuses each catalog after a reorder and a restart', async () => {
+const refresh = (text = '重新评估') => ({ op: 'trigger_system', systemEvent: 'evaluate_routes', language: 'zh', id: randomUUID(), text } as const)
+
+it('queues one initialization event and reuses each catalog after a reorder and a restart', async () => {
   const { root, engine, list, web, rank, ready } = setup()
   const [a, b] = await Promise.all([engine.routing(true), engine.routing(true)])
   expect(a.initialization?.state).toBe('ranking')
@@ -101,7 +119,11 @@ it('separates calibration from chat, shares one in-flight ranking, and reuses ea
   expect((await restored.engine.routing()).snapshot).toBe(page.snapshot)
   expect(restored.web).not.toHaveBeenCalled()
   expect(restored.rank).not.toHaveBeenCalled()
-  expect(readFileSync(join(root, 'pulse/router.session.jsonl'), 'utf8')).toContain('worker-priorities')
+  const log = readFileSync(join(root, 'pulse/router.session.jsonl'), 'utf8')
+  expect(log).toContain('initialize_routes')
+  expect(log).toContain('recommend_routes')
+  expect(log).not.toMatch(/Calibrate|worker-priorities/)
+  expect(restored.store.state.entries.filter(e => e.source === 'system')).toHaveLength(2)
 })
 
 it('waits for first use, then automatically calibrates changed catalogs and reuses previous orders on return', async () => {
@@ -125,7 +147,7 @@ it('waits for first use, then automatically calibrates changed catalogs and reus
   expect(rank.mock.calls[1]?.[0].rows).toHaveLength(2)
   list.push(removed)
   engine.modelsChanged()
-  await wait(() => expect(prepare).toHaveBeenCalledTimes(5))
+  await wait(() => expect(prepare).toHaveBeenCalledTimes(7))
   const restored = await engine.routing()
   expect(restored.initialization?.state).toBe('ready')
   expect(restored.snapshot).toBe(first.snapshot)
@@ -217,8 +239,8 @@ it('keeps valid cached ratings on bad refresh, cools down an unrankable list and
   web.mockRejectedValue(new Error('offline'))
   const initial = await ready()
   expect(initial.initialization?.web).toBe(false)
-  rank.mockResolvedValue('[[0,1,2,3],[0,1,2,3],[1,1,2,3]]')
-  engine.request({ op: 'evaluate', id: randomUUID(), text: '重新评估', evaluation: 'zh' })
+  rank.mockResolvedValue(JSON.stringify({ done: true, actions: [{ op: 'reply', text: '已更新' }] }))
+  engine.request(refresh())
   await wait(() => expect(engine.view().priorityVersion).toBe(2))
   const failed = await engine.routing()
   expect(failed.snapshot).toBe(initial.snapshot)
@@ -233,17 +255,19 @@ it('keeps valid cached ratings on bad refresh, cools down an unrankable list and
   expect(rank).toHaveBeenCalledTimes(3)
 })
 
-it('does not block a new task or publish late results while an obsolete catalog inference hangs', async () => {
-  const { engine, rank, list, inputs } = setup()
+it('does not publish late results after a model change during a system event', async () => {
+  const { engine, rank, list, store } = setup()
   const old = Promise.withResolvers<string>()
   rank.mockImplementationOnce(() => old.promise)
-  engine.request({ op: 'send', project: 'p', text: '私有任务', id: randomUUID() })
-  await wait(() => expect(inputs).toHaveLength(1))
-  expect(rank).toHaveBeenCalledOnce()
+  engine.request(refresh())
+  await wait(() => expect(rank).toHaveBeenCalledOnce())
   list.pop()
+  engine.modelsChanged()
+  old.resolve(JSON.stringify({ done: true, actions: [{ op: 'recommend_routes', recommendations: [{ duty: 'd1', smart: ['r1'] }] }] }))
+  await wait(() => expect(store.state.entries[0]).toMatchObject({ state: 'failed', failure: expect.stringContaining('已变更') }))
+  expect((await engine.routing()).initialization?.state).toBe('pending')
   await engine.routing(true)
-  await wait(() => expect(engine.view().priorityVersion).toBe(1))
-  old.resolve('[]')
+  await wait(() => expect(engine.view().priorityVersion).toBe(2))
   const current = await engine.routing()
   expect(current.initialization?.state).toBe('ready')
   expect(current.orders?.balanced?.order).toHaveLength(2)
@@ -324,7 +348,7 @@ it('calibrates a new description once, using only model identities on the public
   expect(rank).toHaveBeenCalledOnce()
   await engine.routing(true)
   await wait(() => expect(engine.view().priorityVersion).toBe(2))
-  expect(rank.mock.calls.at(-1)?.[0].duties).toEqual([{ name: first.name, description: first.description }])
+  expect(rank.mock.calls.at(-1)?.[0].duties).toMatchObject([{ name: first.name, description: first.description, modes: ['balanced'] }])
   expect(JSON.stringify(web.mock.calls)).not.toContain('访谈')
   await edit({ action: 'editDuty', ...first, description: '归纳共性' })
   await engine.routing(true)
@@ -336,7 +360,7 @@ it('calibrates a new description once, using only model identities on the public
   expect(rank).toHaveBeenCalledTimes(3)
 })
 
-for (const native of [false, true]) it(`routes two tasks in one ${native ? 'native' : 'JSON'} turn via distinct duty indices, then reviews within the original role`, async () => {
+for (const harness of ['dsh', 'codex'] as const) it(`routes two tasks in one ${harness} session via distinct duty indices, then reviews within the original role`, async () => {
   const { engine, port, ext, ready, edit, store, levels } = setup()
   levels.set('codex', ['low', 'high']).set('dsh', ['off', 'high']).set('claude', ['off', 'high'])
   await ready()
@@ -357,17 +381,14 @@ for (const native of [false, true]) it(`routes two tasks in one ${native ? 'nati
     return [{ op: 'start', title: '编程', ids: [one], duty: 'code', route: index('code') },
       { op: 'start', title: '写作', ids: [two], duty: 'writing', route: index('writing') }]
   }
-  port.infer = async (_provider, _model, _system, raw) => {
-    const actions = plan(raw)
-    return JSON.stringify(JSON.parse(raw).evidence ? actions[0] : { done: true, actions: [...actions, { op: 'reply', text: '已安排' }] })
-  }
-  if (native) port.inferTurn = async req => {
-    const source = { model: req.model, provider: req.provider }
-    if (req.messages.length > 1) return { text: '已安排', toolCalls: [], message: createAssistantMessage({ source, content: [{ type: 'text', text: '已安排' }] }) }
-    const toolCalls = plan(JSON.parse(JSON.stringify(req.messages[0])).content[0].text).map(({ op, ...args }, i) => ({
-      id: ToolCallId(`call-${i}`), name: op === 'start' ? 'start_thread' : op, arguments: args,
-    }))
-    return { text: '', toolCalls, message: createAssistantMessage({ source, content: toolCalls.map(call => ({ type: 'tool-call' as const, ...call, arguments: JSON.stringify(call.arguments) })) }) }
+  const prepare = port.prepare
+  port.prepare = async (...args) => ({ ...await prepare(...args), harness, ...(harness === 'codex' && { model: codex.model, provider: '' }) })
+  port.runSession = async req => {
+    expect(req.harness).toBe(harness)
+    for (const { op, ...args } of plan(req.input)) {
+      expect((await req.execute(op === 'start' ? 'start_thread' : op, args)).isError).not.toBe(true)
+    }
+    return '已安排'
   }
   engine.request({ op: 'send', id: one, project: 'p', text: '实现新接口' })
   engine.request({ op: 'send', id: two, project: 'p', text: '写一篇介绍' })
@@ -390,31 +411,33 @@ it('pages by duty without changing route indices, rejects skipped routes before 
   await edit({ action: 'skip', id: 'balanced', duty: 'writing', route: dsh, skip: true })
   ext.registerWorker({ id: 'claude', kind: 'harness', description: 'offline', routes: () => [claude], async run(job) { job.take(); return '结果' } })
   const id = randomUUID(), seen: string[] = []
-  port.infer = async (_provider, _model, _system, raw) => {
+  port.runSession = scriptedSession(raw => {
     const data = JSON.parse(raw)
     if (data.evidence) return JSON.stringify({ op: 'accept_task', id: data.id, reason: '已核对' })
     seen.push(raw)
     if (seen.length === 1) return JSON.stringify({ done: false, actions: [
       { op: 'models', duty: 'writing' }, { op: 'models', duty: 'code', offset: 1 },
     ] })
-    const route = seen.length === 2 ? data.routes.find((r: PulseRoute) => r.worker === 'dsh').i : data.results[0].routes[0].i
+    if (seen.length === 2) return JSON.stringify({ done: false, actions: [{ op: 'start', title: '撰稿', duty: 'writing', ids: [id], route: data.routes.find((r: PulseRoute) => r.worker === 'dsh').i }] })
+    const route = data.results[0].routes[0].i
     return JSON.stringify({ done: true, actions: [{ op: 'start', title: '撰稿', duty: 'writing', ids: [id], route }, { op: 'reply', text: '已安排' }] })
-  }
+  })
   engine.request({ op: 'send', id, project: 'p', text: '写一篇介绍' })
   await wait(() => expect(store.state.tasks?.[0]?.status).toBe('completed'))
   const results = JSON.parse(seen[1]!).results
   expect(results[0]).toMatchObject({ duty: 'writing', total: 2, routes: [{ worker: 'claude', priority: 1, smartPriority: 2 }, { worker: 'codex', priority: 2, smartPriority: 1 }] })
   expect(results[1]).toMatchObject({ duty: 'code', offset: 1, total: 3 })
-  expect(JSON.parse(seen[2]!).results.at(-1).rejected).toContain('unavailable for this duty')
+  expect(JSON.parse(seen[2]!).results.at(-1).error).toContain('unavailable for this duty')
   expect(store.state.threads.map(t => t.route.worker)).toEqual(['claude'])
 })
 
-it('repairs only the missing score column after a truncated cache entry', async () => {
+it('repairs just the damaged duty and mode after an out-of-range cached recommendation', async () => {
   const { root, ready, store } = setup()
   await ready()
   const file = join(store.directory, 'worker-priorities.v2.json')
-  const cache: { ratings: Record<string, number[][]> }[] = JSON.parse(readFileSync(file, 'utf8'))
-  Object.values(cache[0]!.ratings)[0]!.pop()
+  const cache: { picks: Record<string, { index: number }[]> }[] = JSON.parse(readFileSync(file, 'utf8'))
+  const picks = cache[0]!.picks
+  picks[Object.keys(picks).find(k => k.endsWith(':balanced'))!]![0]!.index = 99
   writeFileSync(file, JSON.stringify(cache))
   const reopened = setup(root)
   const preview = await reopened.engine.routing()
@@ -422,7 +445,7 @@ it('repairs only the missing score column after a truncated cache entry', async 
   expect(preview.duties!.balanced!.filter(d => !d.calibrated)).toHaveLength(1)
   expect(reopened.rank).not.toHaveBeenCalled()
   expect((await reopened.ready()).initialization?.state).toBe('ready')
-  expect(reopened.rank.mock.calls[0]![0].duties).toHaveLength(1)
+  expect(reopened.rank.mock.calls[0]![0].duties).toMatchObject([{ modes: ['balanced'] }])
 })
 
 it('includes new enabled custom duties without activating the strategy, but never evaluates disabled ones', async () => {
@@ -433,13 +456,13 @@ it('includes new enabled custom duties without activating the strategy, but neve
   await edit({ action: 'addDuty', id, duty, name: '客户访谈', description: '对话情感分析' })
   expect((await engine.routing()).initialization?.state).toBe('pending')
   await edit({ action: 'enable', id, enabled: false })
-  engine.request({ op: 'evaluate', id: randomUUID(), text: '重新评估', evaluation: 'zh' })
+  engine.request(refresh())
   await wait(() => expect(engine.view().priorityVersion).toBe(2))
   expect(rank.mock.calls.at(-1)![0].duties).toHaveLength(7)
   await edit({ action: 'enable', id, enabled: true })
   await engine.routing(true)
   await wait(() => expect(engine.view().priorityVersion).toBe(3))
-  expect(rank.mock.calls.at(-1)![0].duties).toEqual([{ name: '客户访谈', description: '对话情感分析' }])
+  expect(rank.mock.calls.at(-1)![0].duties).toMatchObject([{ name: '客户访谈', description: '对话情感分析', modes: ['balanced'] }])
   expect(engine.view().config?.profile).toBeUndefined()
 })
 
@@ -492,150 +515,149 @@ it('applies effort per strategy and duty, retaining manual choices through skips
   expect(restored.rank).not.toHaveBeenCalled()
 })
 
-it('reads priorities without side effects and isolates a submitted evaluation and its receipt from ordinary dispatch', async () => {
+it('protects the permanent system source and rejects event fields on ordinary messages', () => {
+  const { engine, ext, store } = setup()
+  const req = refresh()
+  expect(ext.triggers.filter(t => t.id === 'system')).toHaveLength(1)
+  expect(engine.view().sources).not.toContain('system')
+  expect(() => ext.registry.registerTrigger({ id: 'system', description: 'fake' })).toThrow('protected')
+  expect(() => Reflect.apply(ext.registry.notify, undefined, ['system', req])).toThrow('protected')
+  for (const patch of [{ project: 'p' }, { task: 'a' }, { thread: 'a' }, { systemEvent: 'initialize_routes' }, { op: 'send' }]) {
+    expect(command.safeParse({ ...req, ...patch }).success).toBe(false)
+  }
+  for (const extra of [{ replaces: 'bad' }, { systemEvent: 'evaluate_routes' }, { evaluation: 'zh' }]) {
+    expect(command.safeParse({ op: 'send', id: req.id, text: req.text, ...extra }).success).toBe(false)
+  }
+  expect(routing.safeParse({ op: 'routing', regenerate: true }).success).toBe(false)
+  expect(store.state.entries).toHaveLength(0)
+})
+
+it('keeps manual efforts and orders, marks the event and receipt, and never creates a user task', async () => {
   const { engine, inputs, rank, web, store, levels, edit } = setup()
   levels.set('dsh', ['off', 'high'])
-  expect(routing.safeParse({ op: 'routing', regenerate: true }).success).toBe(false)
-  expect(command.safeParse({ op: 'send', id: randomUUID(), text: '评估', evaluation: 'zh' }).success).toBe(false)
   expect((await engine.routing()).initialization?.state).toBe('pending')
   await edit({ action: 'effort', id: 'balanced', duty: 'code', route: dsh, effort: 'off' })
+  await edit({ action: 'move', id: 'balanced', duty: 'code', route: claude, position: 0 })
+  await edit({ action: 'skip', id: 'balanced', duty: 'code', route: codex, skip: true })
   expect(rank).not.toHaveBeenCalled()
   expect(web).not.toHaveBeenCalled()
-  const delay = Promise.withResolvers<void>()
-  const run = rank.getMockImplementation()!
-  rank.mockImplementationOnce(async r => { await delay.promise; return run(r) })
-  const request = { op: 'evaluate', id: randomUUID(), evaluation: 'zh', text: '内部偏好：请更看重中文写作' } as const
-  engine.request(request)
+  const req = refresh('内部偏好：请更看重中文写作')
+  engine.request(command.parse(req))
+  engine.request(req)
+  expect(store.state.entries).toMatchObject([{ id: req.id, source: 'system', triggerId: 'system', systemEvent: 'evaluate_routes', state: 'pending' }])
+  await wait(() => expect(store.state.entries[0]?.state).toBe('handled'))
+  expect(rank).toHaveBeenCalledOnce()
+  expect(rank.mock.calls[0]![0].criteria).toBe(req.text)
+  expect(JSON.stringify(web.mock.calls)).not.toContain('内部偏好')
+  expect(store.state.tasks ?? []).toEqual([])
+  expect(store.state.threads).toEqual([])
+  expect(store.state.entries).toMatchObject([{ source: 'system' }, { source: 'router', responseTo: req.id, text: expect.stringContaining('21/21') }])
+  const code = (await engine.routing()).duties!.balanced!.find(d => d.id === 'code')!
+  expect(code.efforts?.[routeKey(dsh)]).toBe('off')
+  expect(code.order[0]).toBe(routeKey(claude))
+  expect(code.skip).toEqual([routeKey(codex)])
+  engine.request({ op: 'send', id: randomUUID(), text: '后续消息' })
+  await wait(() => expect(inputs).toHaveLength(1))
+  expect(inputs[0]).not.toMatch(/内部偏好|手动设置未改动/u)
+  expect(rank).toHaveBeenCalledOnce()
+})
+
+it('yields to a user message and never applies the interrupted result', async () => {
+  const { engine, store, rank, inputs } = setup()
+  const late = Promise.withResolvers<string>()
+  rank.mockImplementationOnce(() => late.promise)
+  const request = refresh('内部偏好')
   engine.request(request)
   await wait(() => expect(rank).toHaveBeenCalledOnce())
-  expect(rank.mock.calls[0]![0].criteria).toBe(request.text)
-  expect(JSON.stringify(web.mock.calls)).not.toContain('内部偏好')
-  expect(store.state.tasks?.map(t => t.status)).toEqual(['analyzing'])
   engine.request({ op: 'send', id: randomUUID(), text: '普通消息' })
   await wait(() => expect(inputs).toHaveLength(1))
   expect(inputs[0]).not.toContain('内部偏好')
-  delay.resolve()
-  await wait(() => expect(store.state.tasks?.[0]?.status).toBe('completed'))
-  expect(store.state.entries.filter(e => e.evaluation).map(e => e.state)).toEqual(['handled', 'notice'])
-  expect(store.state.threads).toHaveLength(0)
-  expect((await engine.routing()).duties!.balanced!.find(d => d.id === 'code')!.efforts?.[routeKey(dsh)]).toBe('off')
-  engine.request({ op: 'send', id: randomUUID(), text: '后续消息' })
-  await wait(() => expect(inputs).toHaveLength(2))
-  expect(inputs[1]).not.toMatch(/内部偏好|手动设置未改动/u)
-  expect(rank).toHaveBeenCalledOnce()
+  await wait(() => expect(store.state.entries[0]!.state).toBe('handled'))
+  late.resolve('[]')
+  expect(rank).toHaveBeenCalledTimes(2)
+  expect(store.state.entries.filter(e => e.source === 'system')).toHaveLength(1)
+  expect(store.state.entries.filter(e => e.responseTo === request.id)).toHaveLength(1)
+  expect(engine.view().priorityVersion).toBe(1)
 })
 
-it('keeps a failed or interrupted evaluation retryable without launching it on restart', async () => {
+it('supersedes an automatic event with an explicit one rather than publishing two results', async () => {
+  const { engine, rank, store } = setup()
+  const old = Promise.withResolvers<string>()
+  rank.mockImplementationOnce(() => old.promise)
+  await engine.routing(true)
+  await wait(() => expect(rank).toHaveBeenCalledOnce())
+  engine.request(refresh('人工申请'))
+  await wait(() => expect(store.state.entries.at(-1)?.source).toBe('router'))
+  old.resolve('[]')
+  expect(store.state.entries).toMatchObject([{ systemEvent: 'initialize_routes', state: 'ignored' },
+    { systemEvent: 'evaluate_routes', state: 'handled' }, { state: 'notice' }])
+  expect(engine.view().priorityVersion).toBe(1)
+  expect(rank.mock.calls[1]![0].criteria).toBe('人工申请')
+})
+
+it('does not repeatedly schedule the same missing modes after a partial choice, even on restart', async () => {
+  const { engine, rank, root, ready } = setup()
+  rank.mockResolvedValueOnce(JSON.stringify({ done: true, actions: [{ op: 'recommend_routes', recommendations: [{ duty: 'd1', smart: ['r1'] }] }] }))
+  const page = await ready()
+  expect(page.initialization?.state).toBe('fallback')
+  expect(page.duties!.smart![0]!.calibrated).toBe(true)
+  expect(page.duties!.balanced![0]!.calibrated).toBe(false)
+  await engine.dispose()
+  const restored = setup(root)
+  expect((await restored.engine.routing(true)).initialization?.state).toBe('fallback')
+  expect(restored.store.state.entries.filter(e => e.source === 'system')).toHaveLength(1)
+  await restored.edit({ action: 'addDuty', id: 'balanced', name: '额外职责', description: '处理新增需求', duty: randomUUID() })
+  expect((await restored.ready()).initialization?.state).toBe('ready')
+  expect(restored.rank.mock.calls[0]![0].duties.find(d => d.name === 'Routine work')?.modes).toEqual(['balanced', 'efficient'])
+})
+
+it('validates catalog references against pages actually seen during this system event', async () => {
+  const { engine, list, port, store, edit } = setup()
+  for (let i = 0; i < 12; i++) list.push({ ...dsh, provider: `private-${i}` })
+  for (let i = 0; i < 6; i++) await edit({ action: 'addDuty', id: 'balanced', name: `职责${i}`, description: `新增${i}`, duty: randomUUID() })
+  const prepare = vi.spyOn(port, 'prepare')
+  port.runSession = scriptedSession(raw => {
+    const { results, models, duties } = JSON.parse(raw)
+    expect([models.nextOffset, duties.nextOffset]).toEqual([12, 12])
+    expect(raw).not.toContain('private-')
+    const recommendation = (duty: string, route: string) => ({ op: 'recommend_routes', recommendations: [{ duty, balanced: [route] }] })
+    if (!results.length) return JSON.stringify({ done: false, actions: [recommendation('d13', models.items[0].route)] })
+    if (results.length === 1) {
+      expect(results[0].error).toContain('offered duty')
+      return JSON.stringify({ done: false, actions: [{ op: 'read_route_catalog', section: 'duties', offset: 12 },
+        { op: 'read_route_catalog', section: 'models', offset: 12 }] })
+    }
+    expect(results[1].items[0].ref).toBe('d13')
+    expect(results[2].items).toHaveLength(3)
+    return JSON.stringify({ done: true, actions: [recommendation('d13', results[2].items[0].route)] })
+  })
+  engine.request(refresh())
+  await wait(() => expect(store.state.entries[0]?.state).toBe('handled'))
+  expect(prepare.mock.calls[0]?.[2]).toBe(true)
+  expect((await engine.routing()).duties!.balanced!.find(d => d.name === '职责5')?.calibrated).toBe(true)
+})
+
+it('requires explicit re-editing after failure or restart and replaces only failed assessments', async () => {
   const { root, engine, rank, store } = setup()
-  const id = randomUUID()
-  rank.mockRejectedValueOnce(new Error('offline'))
-  engine.request({ op: 'evaluate', id, text: 'prioritize latency', evaluation: 'en' })
-  await wait(() => expect(store.state.tasks?.[0]?.status).toBe('blocked'))
+  const req = { ...refresh('prioritize latency'), language: 'en' } as const
+  rank.mockRejectedValueOnce(new Error('provider secret'))
+  engine.request(req)
+  await wait(() => expect(store.state.entries[0]).toMatchObject({ state: 'failed', failure: expect.stringContaining('did not finish') }))
+  expect(JSON.stringify(engine.view())).not.toContain('provider secret')
+  expect(() => engine.request({ op: 'retry', id: req.id })).toThrow('Reopen')
   rank.mockImplementationOnce(() => new Promise(() => {}))
-  engine.request({ op: 'retry', id })
+  const next = { ...req, id: randomUUID(), replaces: req.id }
+  engine.request(next)
   await wait(() => expect(rank).toHaveBeenCalledTimes(2))
   await engine.dispose()
   const restored = setup(root)
-  expect(restored.store.state.tasks?.[0]).toMatchObject({ status: 'blocked', reason: expect.stringContaining('interrupted') })
+  expect(restored.store.state.entries).toMatchObject([{ state: 'ignored' }, { state: 'failed', failure: expect.stringContaining('interrupted') }])
   expect(restored.rank).not.toHaveBeenCalled()
-  restored.engine.request({ op: 'retry', id })
-  await wait(() => expect(restored.store.state.tasks?.[0]?.status).toBe('completed'))
-  expect(restored.store.state.entries.at(-1)?.text).toContain('Evaluated')
+  expect(() => restored.engine.request({ ...next, id: randomUUID() })).toThrow('Inbox changed')
+  restored.engine.request({ ...req, id: randomUUID(), replaces: next.id })
+  await wait(() => expect(restored.store.state.entries.at(-1)?.text).toContain('Updated'))
   expect(restored.inputs).toHaveLength(0)
-})
-
-it('never cancels a manual evaluation on preview, even when a preview temporarily sees a different catalog', async () => {
-  const { engine, list, rank, store } = setup()
-  const gate = Promise.withResolvers<void>()
-  const run = rank.getMockImplementation()!
-  rank.mockImplementationOnce(async request => { await gate.promise; return run(request) })
-  const id = randomUUID()
-  engine.request({ op: 'evaluate', id, evaluation: 'zh', text: '按职责评估' })
-  await wait(() => expect(rank).toHaveBeenCalledOnce())
-  const row = list.pop()!
-  expect((await engine.routing()).initialization?.state).toBe('pending')
-  list.push(row)
-  expect((await engine.routing()).initialization?.state).toBe('ranking')
-  expect(engine.view().evaluationProgress).toEqual({ id, batch: 1, batches: 1 })
-  gate.resolve()
-  await wait(() => expect(store.state.tasks?.[0]?.status).toBe('completed'))
-  expect(engine.view().evaluationProgress).toBeUndefined()
-  expect(rank).toHaveBeenCalledOnce()
-})
-
-it('publishes only complete matrices, accepts indexed efforts, and records the failed batch without leaking adapter errors', async () => {
-  const { engine, list, rank, store, levels, ready } = setup()
-  for (let i = 0; i < 5; i++) list.push({ ...dsh, provider: `fixture-${i}` })
-  levels.set('dsh', ['off', 'high'])
-  const cached = await ready()
-  expect(rank.mock.calls.map(([request]) => request.rows.length)).toEqual([4, 4])
-  const file = join(store.directory, 'worker-priorities.v2.json')
-  const old = readFileSync(file, 'utf8')
-  const gate = Promise.withResolvers<string>()
-  const compact = async (request: Parameters<typeof rank>[0]) => JSON.stringify(request.rows.map(r =>
-    [r.i, ...request.duties.map(() => r.efforts ? [83, 72, 61, 1, 0, 0] : [83, 72, 61])]))
-  rank.mockImplementation(compact).mockImplementationOnce(compact).mockImplementationOnce(() => gate.promise)
-  const id = randomUUID()
-  engine.request({ op: 'evaluate', id, evaluation: 'zh', text: '优先考虑延迟' })
-  await wait(() => expect(engine.view().evaluationProgress).toEqual({ id, batch: 2, batches: 2 }))
-  expect(readFileSync(file, 'utf8')).toBe(old)
-  gate.reject(new Error('ETIMEDOUT PRIVATE_DATA'))
-  await wait(() => expect(store.state.tasks?.[0]?.status).toBe('blocked'))
-  expect(store.state.tasks![0]!.reason).toMatch(/第 2\/2 批.*超时.*设置未变/u)
-  expect(readFileSync(file, 'utf8')).toBe(old)
-  expect((await engine.routing()).snapshot).toBe(cached.snapshot)
-  const log = readFileSync(join(store.directory, 'router.session.jsonl'), 'utf8').trim()
-  expect(log).not.toContain('PRIVATE_DATA')
-  expect(JSON.parse(log.split('\n').at(-1)!)).toMatchObject({ event: 'failed', batch: 2, batches: 2, reason: 'timeout', manual: true })
-  const retry = command.parse({ op: 'evaluate', id: randomUUID(), replaces: id, evaluation: 'zh', text: '修改偏好' })
-  engine.request(retry)
-  engine.request(retry)
-  await wait(() => expect(store.state.tasks?.map(t => t.status)).toEqual(['dismissed', 'completed']))
-  expect(rank).toHaveBeenCalledTimes(6)
-  const page = await engine.routing()
-  expect(page.duties!.balanced!.find(d => d.id === 'code')!.recommended?.[routeKey(dsh)]).toBe('off')
-  expect(page.duties!.smart!.find(d => d.id === 'code')!.recommended?.[routeKey(dsh)]).toBe('high')
-  expect(store.state.threads).toHaveLength(0)
-})
-
-it.each([['', '空响应'], ['bad', '格式'], ['[]', '完整'], ['[[0,[80,75,50,99,0,0]]]', '完整']])(
-  'gives a specific receipt for an invalid evaluation (%s) without a paid retry', async (response, cause) => {
-    const { engine, rank, store, levels } = setup()
-    levels.set('dsh', ['off', 'high'])
-    rank.mockResolvedValue(response)
-    engine.request({ op: 'evaluate', id: randomUUID(), evaluation: 'zh', text: '测试' })
-    await wait(() => expect(store.state.tasks?.[0]?.status).toBe('blocked'))
-    expect(store.state.tasks![0]!.reason).toContain(cause)
-    expect((await engine.routing(true)).initialization?.state).toBe('fallback')
-    expect(rank).toHaveBeenCalledOnce()
-  },
-)
-
-it('uses independent batch deadlines and detaches a hung batch without publishing partial scores', async () => {
-  const { engine, list, rank, store, levels } = setup()
-  for (let i = 0; i < 5; i++) list.push({ ...dsh, provider: `fixture-${i}` })
-  levels.set('dsh', ['off', 'high'])
-  const clocks: AbortController[] = []
-  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
-    const clock = new AbortController()
-    clocks.push(clock)
-    return clock.signal
-  })
-  try {
-    const run = rank.getMockImplementation()!
-    let first: AbortController
-    rank.mockImplementationOnce(async request => { first = clocks.at(-1)!; return run(request) })
-    rank.mockImplementationOnce(() => new Promise(() => {}))
-    engine.request({ op: 'evaluate', id: randomUUID(), evaluation: 'en', text: 'test' })
-    await wait(() => expect(rank).toHaveBeenCalledTimes(2))
-    expect(clocks.at(-1)).not.toBe(first!)
-    first!.abort()
-    await engine.routing()
-    expect(store.state.tasks?.[0]?.status).toBe('analyzing')
-    clocks.at(-1)!.abort(new DOMException('deadline', 'TimeoutError'))
-    await wait(() => expect(store.state.tasks?.[0]?.reason).toMatch(/Batch 2\/2:.*exceeded 2 seconds/))
-    expect((await engine.routing()).duties!.balanced!.every(d => !d.calibrated)).toBe(true)
-  } finally { timeout.mockRestore() }
+  expect(restored.store.state.tasks ?? []).toEqual([])
 })
 
 const timer = { name: '每周进度', instruction: '提醒我检查进度', spec: { kind: 'timer', cron: '0 9 * * 1', zone: 'Asia/Shanghai' } }
@@ -643,24 +665,135 @@ const configTools = ['read_config', 'write_config', 'edit_strategy', 'register_t
 
 type Call = [string, Record<string, unknown>]
 function controlTurns(port: RouterPort, respond: (index: number, messages: string[]) => Call[] | string) {
-  let index = 0
-  port.inferTurn = async req => {
-    const step = index++
-    if (!step) {
-      expect(req.tools.map(t => t.name)).toEqual(expect.arrayContaining(configTools))
-      expect(req.system).toContain('recover the full plan')
+  port.runSession = async req => {
+    expect(req.tools.map(t => t.name)).toEqual(expect.arrayContaining(configTools))
+    expect(req.system).toContain('recover the full plan')
+    expect(req.tools.map(t => t.name)).not.toContain('evaluate_routes')
+    const messages = [req.input]
+    for (let step = 0; step < 10; step++) {
+      const calls = respond(step, messages)
+      if (typeof calls === 'string') return calls
+      for (const [name, args] of calls) messages.push(JSON.stringify((await req.execute(name, args)).result))
     }
-    const result = respond(step, req.messages.filter(m => m.role === 'tool' || m.role === 'user').map(m => JSON.stringify(m)))
-    const text = typeof result === 'string' ? result : ''
-    const toolCalls = typeof result === 'string' ? [] : result.map(([name, args], i) => ({ id: ToolCallId(`call-${step}-${i}`), name, arguments: args }))
-    return { text, toolCalls, message: createAssistantMessage({ source: { model: req.model, provider: req.provider },
-      content: text ? [{ type: 'text', text }] : toolCalls.map(call => ({ type: 'tool-call' as const, ...call, arguments: JSON.stringify(call.arguments) })) }) }
+    throw new Error('Unfinished test script')
   }
 }
-const resultAt = (messages: string[], i: number) => JSON.parse(JSON.parse(messages[i]!).content[0].text)
+const resultAt = (messages: string[], i: number) => JSON.parse(messages[i]!)
+
+it('uses the regular native tool loop and streams actual tool steps before committing', async () => {
+  const { engine, store, port, web, rank } = setup()
+  const gate = Promise.withResolvers<void>()
+  const lookup = web.getMockImplementation()!
+  web.mockImplementationOnce(async args => { await gate.promise; return lookup(args) })
+  const req = refresh()
+  const seen: string[][] = []
+  port.runSession = async turn => {
+    seen.push(turn.tools.map(t => t.name))
+    const data = JSON.parse(turn.input)
+    expect(data.inbox).toEqual([{ source: 'system', event: req.systemEvent, language: 'zh', id: req.id, text: req.text }])
+    expect(turn.input).not.toMatch(/private-gateway|Private project|secret/)
+    const route = data.models.items.find((item: { worker: string }) => item.worker === 'dsh').route
+    const duty = data.duties.items[0].ref
+    const [, research] = await Promise.all([turn.execute('read_route_catalog', { section: 'duties' }), turn.execute('research_model', { route })])
+    expect(JSON.stringify(research)).toContain('Public references')
+    expect(JSON.stringify(research)).not.toContain('javascript:')
+    const submitted = await turn.execute('recommend_routes', { recommendations: [{ duty, balanced: [route] }] })
+    expect(submitted.result).toEqual({ staged: 1, recommended: 1, total: 21 })
+    return '按需推荐。'
+  }
+  engine.request(req)
+  await wait(() => expect(web).toHaveBeenCalledOnce())
+  expect(engine.view().live?.router?.steps.map(s => [s.label, s.state])).toEqual([['read_route_catalog', 'done'], ['research_model', 'running']])
+  expect(engine.view().processing).toEqual([req.id])
+  expect(engine.view().priorityVersion).toBe(0)
+  gate.resolve()
+  await wait(() => expect(store.state.entries[0]?.state).toBe('handled'))
+  expect(seen).toEqual([['read_route_catalog', 'research_model', 'recommend_routes']])
+  const receipt = store.state.entries.at(-1)!
+  expect(receipt.process?.steps?.map(s => s.label)).toEqual(seen[0])
+  expect(receipt.text).toContain('1/21')
+  expect(receipt.text).toContain('按需推荐')
+  expect(rank).not.toHaveBeenCalled()
+  expect(engine.view().live?.router).toBeUndefined()
+})
+
+it.each(['', '我将提交推荐。'])('does not synthesize another turn for a missing recommendation: %s', async text => {
+  const { engine, store, port, ready } = setup()
+  const before = await ready()
+  const run = vi.fn<RouterPort['runSession']>(async req => {
+    expect(req).not.toHaveProperty('maxTokens')
+    for (let i = 0; i < 12; i++) await req.execute('read_route_catalog', { section: 'models' })
+    expect((await req.execute('recommend_routes', { recommendations: [] })).isError).toBe(true)
+    return text
+  })
+  port.runSession = run
+  engine.request(refresh())
+  await wait(() => expect(store.state.entries.at(-1)?.state).toBe('failed'))
+  expect(run).toHaveBeenCalledOnce()
+  expect((await engine.routing()).initialization?.updated).toBe(before.initialization?.updated)
+})
+
+it('commits valid staged recommendations when the native final text is empty', async () => {
+  const { engine, store, port } = setup()
+  const run = vi.fn<RouterPort['runSession']>(async req => {
+    const route = JSON.parse(req.input).models.items[0].route
+    await req.execute('recommend_routes', { recommendations: [{ duty: 'd1', balanced: [route] }] })
+    return ''
+  })
+  port.runSession = run
+  engine.request(refresh())
+  await wait(() => expect(store.state.entries[0]?.state).toBe('handled'))
+  expect(run).toHaveBeenCalledOnce()
+  expect(store.state.entries.at(-1)?.text).toContain('1/21')
+})
+
+it('does not turn same-text user messages into a manual refresh', async () => {
+  const { engine, store, port, rank, ready } = setup()
+  await ready()
+  rank.mockClear()
+  controlTurns(port, () => '可以先看路由页面的职责排序。')
+  const id = randomUUID()
+  engine.request({ op: 'send', id, text: '请重新评估路由' })
+  await wait(() => expect(store.state.entries.find(e => e.id === id)?.state).toBe('handled'))
+  expect(store.state.entries.some(e => e.systemEvent === 'evaluate_routes')).toBe(false)
+  expect(store.state.entries.at(-1)?.text).toContain('职责排序')
+  expect(rank).not.toHaveBeenCalled()
+})
+
+it('allows the external Router to repair a rejected recommendation without running other actions', async () => {
+  const { engine, store, port, levels, web } = setup()
+  levels.set('dsh', ['off', 'high'])
+  const prepare = port.prepare
+  port.prepare = async config => ({ ...await prepare(config), harness: 'codex', provider: '', model: codex.model })
+  const run = vi.fn<RouterPort['runSession']>(async req => {
+    expect(req.harness).toBe('codex')
+    expect(req.model).toBe(codex.model)
+    expect(req.tools.map(t => t.name)).not.toContain('write_config')
+    expect((await req.execute('write_config', { workers: 9 })).isError).toBe(true)
+    const route = JSON.parse(req.input).models.items.find((m: { worker: string }) => m.worker === 'dsh').route
+    for (const [choice, reason] of [['r99', 'available route'], [`${route}:invalid`, 'Unsupported effort']]) {
+      const rejected = await req.execute('recommend_routes', { recommendations: [
+        { duty: 'd1', smart: [route] }, { duty: 'd1', balanced: [choice] },
+      ] })
+      expect(JSON.stringify(rejected.result)).toContain(reason)
+    }
+    await req.execute('recommend_routes', { recommendations: [{ duty: 'd1', balanced: [`${route}:high`] }] })
+    return ''
+  })
+  port.runSession = run
+  engine.request(refresh())
+  await wait(() => expect(store.state.entries[0]?.state).toBe('handled'))
+  expect(run).toHaveBeenCalledOnce()
+  expect(web).not.toHaveBeenCalled()
+  expect(store.state.entries.at(-1)?.text).toContain('1/21')
+  expect(store.state.config).toBeUndefined()
+  expect(store.state.threads).toHaveLength(0)
+  expect(store.state.tasks ?? []).toEqual([])
+  expect((await engine.routing()).duties!.balanced![0]!.recommended?.[routeKey(dsh)]).toBe('high')
+})
 
 it('stages a long proposal, edits multiple profiles and duties, reads the draft, then persists the real order and effort with a named trigger', async () => {
-  const { engine, ready, store, port, levels, root } = setup(undefined, 6)
+  const { engine, ready, store, port, levels, root } = setup()
   levels.set('codex', ['low', 'high'])
   levels.set('dsh', ['off', 'high'])
   const before = await ready()
@@ -712,7 +845,7 @@ it('stages a long proposal, edits multiple profiles and duties, reads the draft,
 })
 
 it('exposes only issued config references, preserves atomicity on unsupported effort and discards an optimistic answer', async () => {
-  const { engine, store, port, ready } = setup(undefined, 5)
+  const { engine, store, port, ready } = setup()
   await ready()
   controlTurns(port, (step, messages) => {
     if (!step) return [['register_trigger', timer], ['write_config', { router: 'r1' }], ['read_config', { section: 'routes' }]]
@@ -724,16 +857,16 @@ it('exposes only issued config references, preserves atomicity on unsupported ef
     return '已经修改成功'
   })
   engine.request({ op: 'send', id: randomUUID(), text: '设置路由并添加提醒' })
-  await wait(() => expect(store.state.entries[0]?.state).toBe('failed'))
+  await wait(() => expect(store.state.entries.find(e => e.source === 'user')?.state).toBe('failed'))
   expect(store.state.rules).toHaveLength(0)
   expect(store.state.config).toBeUndefined()
-  expect(store.state.entries).toHaveLength(1)
-  expect(store.state.entries[0]?.receipts).toBeUndefined()
-  expect(store.state.entries[0]?.failure).toContain('Unsupported Worker effort')
+  expect(store.state.entries.filter(e => e.source === 'user')).toHaveLength(1)
+  expect(store.state.entries.find(e => e.source === 'user')?.receipts).toBeUndefined()
+  expect(store.state.entries.find(e => e.source === 'user')?.failure).toContain('Unsupported Worker effort')
 })
 
 it('keeps strategy edits on the draft when the panel opens and rejects an obsolete catalog before saving', async () => {
-  const { engine, ready, store, port } = setup(undefined, 6)
+  const { engine, ready, store, port } = setup()
   await ready()
   controlTurns(port, (step, messages) => {
     if (!step) return [['edit_strategy', { action: 'create', source: 'balanced', name: '项目专用' }]]
@@ -748,49 +881,48 @@ it('keeps strategy edits on the draft when the panel opens and rejects an obsole
     return '已保存项目专用策略'
   })
   engine.request({ op: 'send', id: randomUUID(), text: '创建项目专用策略' })
-  await wait(() => expect(store.state.entries[0]?.failure).toContain('Model list changed'))
+  await wait(() => expect(store.state.entries.find(e => e.source === 'user')?.failure).toContain('Model list changed'))
   expect(store.state.config).toBeUndefined()
 })
 
-it('edits priorities through the external JSON loop, assigns receipts to the requesting messages and retries a rejected batch without side effects', async () => {
-  const { engine, store, port, ready, levels } = setup(undefined, 5)
+it('edits priorities through the external native session, assigns receipts to the requesting messages and retries a rejected batch without side effects', async () => {
+  const { engine, store, port, ready, levels } = setup()
   levels.set('codex', ['low', 'high'])
   await ready()
   const first = randomUUID(), second = randomUUID()
   const prepare = port.prepare
   port.prepare = async config => ({ ...await prepare(config), harness: 'codex', provider: '', model: codex.model })
-  let steps = 0
-  port.infer = async (_p, _m, system, raw) => {
-    expect(system).toContain('write_config(')
-    const input = JSON.parse(raw)
-    if (++steps === 1) return JSON.stringify({ done: false, actions: [{ op: 'read_config', section: 'routes', query: 'codex' }] })
+  let sessions = 0
+  port.runSession = async req => {
+    sessions++
+    expect(req.tools.map(t => t.name)).toContain('write_config')
+    const data = await req.execute('read_config', { section: 'routes', query: 'codex' })
+    const route = JSON.parse(JSON.stringify(data.result)).items[0].route
+    await req.execute('register_trigger', { event: second, ...timer })
+    const write = (effort: string) => req.execute('write_config', { event: first, router: route, effort: 'low', preferences: [{ route, action: 'prefer' }],
+      priorities: [{ profile: 'efficient', duties: ['writing'], order: [route], overrides: [{ route, effort }] }] })
+    expect(JSON.stringify(await write('invalid'))).toContain('Unsupported Worker effort')
     expect(store.state.rules).toHaveLength(0)
     expect(store.state.config).toBeUndefined()
-    if (steps === 3) expect(input.results.at(-1).rejected).toContain('Unsupported Worker effort')
-    const route = input.results[0].items[0].route
-    return JSON.stringify({ done: true, actions: [
-      { op: 'register_trigger', event: second, ...timer },
-      { op: 'write_config', event: first, router: route, effort: 'low', preferences: [{ route, action: 'prefer' }],
-        priorities: [{ profile: 'efficient', duties: ['writing'], order: [route], overrides: [{ route, effort: steps === 2 ? 'invalid' : 'high' }] }] },
-      { op: 'reply', text: '已更新优先级，也添加了提醒' },
-    ] })
+    expect((await write('high')).isError).not.toBe(true)
+    return '已更新优先级，也添加了提醒'
   }
   engine.request({ op: 'send', id: first, text: '改写作配置' })
   engine.request({ op: 'send', id: second, text: '添提醒' })
-  await wait(() => expect(store.state.entries.slice(0, 2).map(e => e.state)).toEqual(['handled', 'handled']))
-  expect(steps).toBe(3)
+  await wait(() => expect(store.state.entries.filter(e => e.source === 'user').map(e => e.state)).toEqual(['handled', 'handled']))
+  expect(sessions).toBe(1)
   expect(store.state.rules).toHaveLength(1)
   expect(store.state.config).toMatchObject({ harness: 'codex', model: codex.model, effort: 'low', preferences: [{ ...codex, action: 'prefer' }] })
   expect(store.state.duties!.efficient!.find(d => d.id === 'writing')?.efforts).toEqual({ [routeKey(codex)]: 'high' })
-  expect(store.state.entries.slice(0, 2).map(e => e.receipts)).toEqual([['write_config'], ['register_trigger']])
+  expect(store.state.entries.filter(e => e.source === 'user').map(e => e.receipts)).toEqual([['write_config'], ['register_trigger']])
 })
 
 it('never advertises configuration controls on worker inquiries, notifications, or a resumed task', () => {
   for (const mode of ['worker_ask', 'notify', 'user'] as const) {
-    const tools = buildRouterToolSchemas({ mode, allowReads: true, workerFeedback: true, allowControls: mode !== 'user' })
+    const tools = buildRouterToolSchemas({ mode, workerFeedback: true, allowControls: mode !== 'user' })
     expect(tools.filter(t => configTools.includes(t.name))).toEqual([])
   }
-  const final = buildRouterToolSchemas({ mode: 'user', allowReads: false }).map(t => t.name)
-  expect(final).not.toContain('read_config')
+  const final = buildRouterToolSchemas({ mode: 'user' }).map(t => t.name)
+  expect(final).toContain('read_config')
   expect(final).toEqual(expect.arrayContaining(configTools.slice(1)))
 })

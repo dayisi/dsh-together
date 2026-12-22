@@ -176,9 +176,21 @@ describe('ClaudeManagedProvider AskUserQuestion bridge', () => {
     }))
     await vi.waitFor(() => expect(captured).toHaveLength(1))
 
-    const decision = await captured.at(-1)?.options.canUseTool?.(
+    const inWorkspace = await captured.at(-1)?.options.canUseTool?.(
       'Write',
       { file_path: '/tmp/x', content: 'y' },
+      { toolUseID: 'toolu_write_inside', signal: new AbortController().signal },
+    )
+    expect(inWorkspace).toEqual({
+      behavior: 'allow',
+      toolUseID: 'toolu_write_inside',
+      updatedInput: { file_path: '/tmp/x', content: 'y' },
+    })
+    expect(approvals).toHaveLength(0)
+
+    const decision = await captured.at(-1)?.options.canUseTool?.(
+      'Write',
+      { file_path: '/var/outside/x', content: 'y' },
       { toolUseID: 'toolu_write', signal: new AbortController().signal },
     )
 
@@ -188,7 +200,7 @@ describe('ClaudeManagedProvider AskUserQuestion bridge', () => {
     expect(decision).toEqual({
       behavior: 'allow',
       toolUseID: 'toolu_write',
-      updatedInput: { file_path: '/tmp/x', content: 'y' },
+      updatedInput: { file_path: '/var/outside/x', content: 'y' },
     })
     captured.at(-1)!.finish()
     await running

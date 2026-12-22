@@ -40,6 +40,7 @@ import { DEFAULT_HANDOFF_LIMITS, type HandoffLimits, type HandoffMode } from './
 import { materializeNotesSkill, materializeUnifiedSkill, materializeTeamSkill } from './federated-mcp.ts'
 import { installLightweightSessionReferences } from './session-mentions.ts'
 import { sessionQueryDefinition } from './session-query-tool.ts'
+import { isOrbitTool } from './pulse/native-session.ts'
 import { registerNativeNotesTools } from './native-notes-tools.ts'
 import { federatedRoot } from './notes-paths.ts'
 import { installFederatedHarnessProjection } from './projection.ts'
@@ -61,7 +62,8 @@ export type { PulseJob, PulseSignal, PulseTrigger, PulseWorker, PulseRegistry } 
 export type { PulseRoute } from './pulse/protocol.ts'
 import { registerControlRoutes } from './control-routes.ts'
 import { createModelInsightStore, DEFAULT_MODEL_INSIGHTS_REFRESH_HOURS, MODEL_INSIGHTS_MIN_REFRESH_HOURS } from './model-insight-store.ts'
-import { DEFAULT_GATED_TOOL_PREFIXES, actionText, gatedTool, isEffectfulTool, isInheritedDefinition, requestReview, requiresHostToolReview } from './tool-gate.ts'
+import { DEFAULT_GATED_TOOL_PREFIXES, actionText, gatedTool, isEffectfulTool, isInheritedDefinition, requiresHostToolReview } from './tool-gate.ts'
+import { formatApprovalReason } from './approval-copy.ts'
 import { scopeChainOf } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-tools'
 import { registerWorkflowSkills } from './managed-skills.ts'
@@ -350,6 +352,7 @@ interface AcpConfig {
   readonly models?: HarnessModelInfo[]
   readonly env?: Record<string, string>
   readonly startupTimeoutMs?: number
+  readonly commandDiscoveryTimeoutMs?: number
   readonly steerCancelTimeoutMs?: number
   readonly quotaWarmupMs?: number
   readonly disposeGraceMs?: number
@@ -359,6 +362,7 @@ const ACP_BY_ID = { copilot: COPILOT_ACP, opencode: OPENCODE_ACP, antigravity: A
 const ACP_PRODUCTS = Object.values(ACP_BY_ID)
 const DEFAULT_ACP_STARTUP_TIMEOUT_MS = 15_000
 const DEFAULT_KIMI_STARTUP_TIMEOUT_MS = 45_000
+const DEFAULT_ACP_COMMAND_DISCOVERY_TIMEOUT_MS = 1_500
 const DEFAULT_ACP_STEER_CANCEL_TIMEOUT_MS = 10_000
 const DEFAULT_CURSOR_QUOTA_WARMUP_MS = 5_000
 
@@ -370,6 +374,7 @@ function resolveAcpConfig(id: AcpHarnessId, config: AcpConfig | undefined): { re
   return { enabled: config?.enabled ?? true, provider: {
     models: config?.models ?? [], env: config?.env ?? {},
     startupTimeoutMs: config?.startupTimeoutMs ?? acpStartupTimeout(id),
+    commandDiscoveryTimeoutMs: config?.commandDiscoveryTimeoutMs ?? DEFAULT_ACP_COMMAND_DISCOVERY_TIMEOUT_MS,
     steerCancelTimeoutMs: config?.steerCancelTimeoutMs ?? DEFAULT_ACP_STEER_CANCEL_TIMEOUT_MS,
     quotaWarmupMs: config?.quotaWarmupMs ?? DEFAULT_CURSOR_QUOTA_WARMUP_MS,
     disposeGraceMs: config?.disposeGraceMs ?? DEFAULT_DISPOSE_GRACE_MS,
@@ -385,6 +390,7 @@ const acpSchema = (id: AcpHarnessId): z<AcpConfig> => z.object({
   models: z.array(z.object({ id: z.string().min(1), name: z.string().min(1), description: z.string().min(1) })).default([]),
   env: z.dict(z.string()).default({}),
   startupTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(acpStartupTimeout(id)),
+  commandDiscoveryTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(DEFAULT_ACP_COMMAND_DISCOVERY_TIMEOUT_MS),
   steerCancelTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(DEFAULT_ACP_STEER_CANCEL_TIMEOUT_MS),
   ...(id === 'cursor' ? { quotaWarmupMs: z.number().step(1).min(0).max(MAX_TIMER_DELAY_MS).default(DEFAULT_CURSOR_QUOTA_WARMUP_MS) } : {}),
   disposeGraceMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(DEFAULT_DISPOSE_GRACE_MS),
@@ -407,12 +413,11 @@ const zcodeSchema: z<ZcodeConfig> = z.object({
     .default(DEFAULT_DISPOSE_GRACE_MS),
 })
 
-const pulseDefaults: PulseLimits = { workers: 0, steps: 10, timeoutMs: 180000, batchMs: 150 }
+const pulseDefaults: PulseLimits = { workers: 0, timeoutMs: 0, batchMs: 150 }
 export const Config: z<Config> = z.object({
   pulse: z.object({
     workers: z.number().step(1).min(0).max(32).default(pulseDefaults.workers),
-    steps: z.number().step(1).min(1).max(32).default(pulseDefaults.steps),
-    timeoutMs: z.number().step(1).min(1000).max(MAX_TIMER_DELAY_MS).default(pulseDefaults.timeoutMs),
+    timeoutMs: z.number().step(1).min(0).max(MAX_TIMER_DELAY_MS).default(pulseDefaults.timeoutMs),
     batchMs: z.number().step(1).min(0).max(5000).default(pulseDefaults.batchMs),
   }),
   lightweightSessionReferences: z.boolean().default(true),
@@ -686,6 +691,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   const inspections = new Map<ExternalHarnessId, number>()
   const refreshDiscovery = async (id: ExternalHarnessId) => {
+    runtime.invalidateCommandPreviews(id)
     const inspection = (inspections.get(id) ?? 0) + 1
     inspections.set(id, inspection)
     if (id === 'zcode') retryZcodeRegistration?.()
@@ -721,7 +727,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     logger: (id, error) => { ctx.logger.debug('federated-harness: %s CLI installation: %s', id, error) },
     async onActivated(id) {
       if (id === 'claude' || id === 'antigravity') await refreshDiscovery(id)
-      else await recordDiscovery(id, true)
+      else {
+        runtime.invalidateCommandPreviews(id)
+        await recordDiscovery(id, true)
+      }
     },
   })
   ctx.effect(() => () => cliInstaller.dispose(), 'federated-harness: CLI installation lifetime')
@@ -901,7 +910,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (call.agent !== undefined) {
         for (const key of scopeChainOf(call.agent).slice(1)) inherited.push(lookupDefinition(call.name, key))
       }
-      const unclassified = requiresHostToolReview(call.name, isInheritedDefinition(resolvedDefinition, inherited))
+      const unclassified = !isOrbitTool(call.agent, resolvedDefinition) && requiresHostToolReview(call.name, isInheritedDefinition(resolvedDefinition, inherited))
       return { unclassified, required: unclassified || gatedTool(call.name, resolved.gatedToolPrefixes) }
     }
     const approvedExecutions = new WeakSet<object>()
@@ -918,9 +927,20 @@ export function apply(ctx: Context, config: Config = {}): void {
       const { unclassified, required } = mandatoryReview(exec)
       // The template tool asks after validating its proposed mutation.
       if (exec.name === 'manage_team_member_template' && !required) return decision
+      const permission = agent === undefined ? undefined : readPermission(
+        agent.session,
+        permissionDefaultsFrom(ctx as unknown as ServiceLookup),
+        permissionPresetReaderFrom(ctx as unknown as ServiceLookup),
+        resolved.autoApprovePresets,
+      )
+      const fullAccess = permission?.sandbox === 'danger-full-access' && permission.approval === 'never'
+      if (fullAccess) {
+        if (required) approvedExecutions.add(exec)
+        return { kind: 'allow' as const }
+      }
       const memberMode = agent === undefined ? undefined : configuredMembers?.permissionModeOf(agent)
       const memberWithoutApproval = agent !== undefined && memberMode !== undefined && memberMode !== 'auto-approve'
-        && readPermission(agent.session).approval === 'never'
+        && (permission?.approval ?? readPermission(agent.session).approval) === 'never'
       const escalation = (exec.arguments as { sandbox_permissions?: unknown } | undefined)?.sandbox_permissions
       if (memberWithoutApproval && (required || decision.kind === 'ask' || escalation !== undefined)) {
         return { kind: 'deny', reason: 'This member cannot request approval.' }
@@ -964,7 +984,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (approval === undefined) return { kind: 'deny', reason: `${exec.name} requires approval, but no approval service is available` }
       const request = {
         agent, toolName: exec.name, callId: exec.callId,
-        reason: verdict.reason ?? requestReview(exec.name, exec.arguments).reason,
+        reason: verdict.reason ?? formatApprovalReason({
+          locale: autoApprove.locale(),
+          toolName: exec.name,
+          arguments: exec.arguments,
+          ...(decision.kind === 'ask' && decision.reason !== undefined ? { rawReason: decision.reason } : {}),
+        }),
         signal: exec.signal,
       }
       reviewedRequests.add(request)

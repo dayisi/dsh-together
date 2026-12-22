@@ -453,6 +453,19 @@ describe('AutoApproveReviewer', () => {
     session.append('approval/policy', { policy: 'never' })
     const reviewer = reviewerFor(settingsStore({ trigger, allowedDshTools: ['skill'] }))
     expect(await reviewer.authorize({ session, toolName: 'skill', dshTool: true })).toMatchObject({ decision: 'deny' })
+
+    session.append('sandbox/mode', { mode: 'danger-full-access' })
+    const fullAccessReviewer = reviewerFor(settingsStore({
+      trigger,
+      denyList: ['rm -rf', 'mcp__github__'],
+      allowedDshTools: [],
+    }))
+    expect(await fullAccessReviewer.authorize({
+      session,
+      toolName: 'mcp__github__delete_repo',
+      action: 'rm -rf /',
+      dshTool: true,
+    })).toMatchObject({ decision: 'allow' })
   })
 
   it('finds a review that ran before this process started', async () => {

@@ -1,5 +1,5 @@
 /** Local cross-workspace dispatch inbox with real-time SSE streaming and DSH-native UI. */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import {
   IconAlarmClockOutlineRegular,
   IconBranchOutlineRegular,
@@ -18,7 +18,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { postPulse } from './pulse-api.ts'
 import { isHarness } from '../harness-ids.ts'
-import { isPulseTimeout, PULSE_ROUTER_BUILD, PULSE_STREAM_PATH, type PulseCommand, type PulseEntry, type PulseTask, type PulseView } from '../pulse/protocol.ts'
+import { isPulseTimeout, PULSE_ROUTER_BUILD, PULSE_STREAM_PATH, type PulseCommand, type PulseEntry, type PulseLiveRouter, type PulseTask, type PulseView } from '../pulse/protocol.ts'
 import { HarnessModelMark } from './HarnessModelMark.tsx'
 import type { FederatedHarnessKey } from './locales.ts'
 import { TaskState, blockedReason, outstanding } from './PulseTasks.tsx'
@@ -42,6 +42,46 @@ type Page = typeof pages[number]
 type Section = Exclude<Page, 'feed'>
 type Thread = PulseView['threads'][number]
 const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+
+function dayKey(at: number): string {
+  const d = new Date(at)
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+}
+
+function formatDayDivider(at: number, t: Translate): string {
+  const d = new Date(at)
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const targetDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const diffDays = Math.round((today - targetDay) / 86_400_000)
+  const isEn = t('insight.language') === 'en'
+  if (diffDays === 0) return isEn ? 'Today' : '今天'
+  if (diffDays === 1) return isEn ? 'Yesterday' : '昨天'
+  const sameYear = d.getFullYear() === now.getFullYear()
+  return d.toLocaleDateString(isEn ? 'en-US' : 'zh-CN', sameYear
+    ? { month: 'short', day: 'numeric' }
+    : { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
+/** Highlight Orbit @mentions inside user bubbles while preserving verbatim textContent. */
+function renderUserText(text: string): ReactNode {
+  if (!text.includes('@')) return text
+  const parts: ReactNode[] = []
+  const re = /(^|[\s([{"'，。；：、])(@(?:(?:thread|ws):(?:"[^"\n]+"|[^\s@]+)|[a-z0-9_-]+(?:\/[a-z0-9._:-]+)?(?::plan)?))/giu
+  let last = 0
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    const prefix = match[1] ?? ''
+    const token = match[2] ?? ''
+    const tokenStart = match.index + prefix.length
+    if (tokenStart > last) parts.push(text.slice(last, tokenStart))
+    parts.push(<span key={tokenStart} className={css.inlineMention}>{token}</span>)
+    last = tokenStart + token.length
+  }
+  if (last === 0) return text
+  if (last < text.length) parts.push(text.slice(last))
+  return parts
+}
 
 function routerNotice(view: PulseView | undefined, t: Translate): string {
   if (!view) return ''
@@ -203,12 +243,13 @@ function Worker({ thread }: { thread: Thread }) {
 }
 
 /** Compact segmented pill switcher inspired by DSH's sleek header view tabs. */
-function HeaderTabs({ value, onChange, label, t, liveCount }: {
+function HeaderTabs({ value, onChange, label, t, liveCount, openTaskCount }: {
   value: Page
   onChange: (next: Page) => void
   label: string
   t: Translate
   liveCount: number
+  openTaskCount: number
 }) {
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next: number
@@ -233,6 +274,7 @@ function HeaderTabs({ value, onChange, label, t, liveCount }: {
       {pages.map((key, index) => {
         const selected = key === value
         const tabLabel = t(key === 'feed' ? 'pulse.chat' : `pulse.${key}`)
+        const badge = key === 'threads' ? liveCount : key === 'tasks' ? openTaskCount : 0
         return (
           <button
             key={key}
@@ -248,7 +290,7 @@ function HeaderTabs({ value, onChange, label, t, liveCount }: {
             onKeyDown={event => onKeyDown(event, index)}
           >
             <span>{tabLabel}</span>
-            {key === 'threads' && liveCount > 0 && <span className={css.tabCount}>{liveCount}</span>}
+            {badge > 0 && <span className={css.tabCount} data-live={key === 'threads' || undefined}>{badge}</span>}
           </button>
         )
       })}
@@ -284,7 +326,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
   const { data, request, error, clear } = usePulse(t)
   const [page, setPage] = useState<Page>('feed')
   const [evaluationId, setEvaluationId] = useState<string | null>(null)
-  const evaluating = evaluationId !== null
+  const fromRouting = evaluationId !== null
   const show = useCallback((next: Page) => {
     setEvaluationId(null)
     setPage(next)
@@ -378,7 +420,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
   }, [focusOpen, setFocusOpen])
 
   const historyAddress = target || '__router__'
-  const address = evaluating ? evaluationAddress + evaluationId : reference ? `task:${reference}` : historyAddress
+  const address = fromRouting ? evaluationAddress + evaluationId : reference ? `task:${reference}` : historyAddress
   const draft = workspace.drafts.get(address) ?? ''
   const write = useCallback((text: string) => {
     if (text) workspace.drafts.set(address, text)
@@ -387,11 +429,11 @@ export function PulsePanel({ t, workspace, open, genui }: {
   }, [workspace, address])
 
   const activeMention = useMemo(() => {
-    if (evaluating) return null
+    if (fromRouting) return null
     const found = findActiveMention(draft, caret)
     if (!found || dismissedMentionAt === found.start) return null
     return found
-  }, [draft, caret, dismissedMentionAt, evaluating])
+  }, [draft, caret, dismissedMentionAt, fromRouting])
 
   const mentionItems = useMemo(
     () => (activeMention && data ? buildMentionItems(data, activeMention.query, t) : []),
@@ -460,15 +502,15 @@ export function PulsePanel({ t, workspace, open, genui }: {
   }, [request])
 
   const fillDraftFromGenui = useCallback(async (text: string) => {
-    const previous = evaluating && workspace.drafts.get(historyAddress)
+    const previous = fromRouting && workspace.drafts.get(historyAddress)
     const next = previous ? `${previous}\n${text}` : text
-    if (evaluating) {
+    if (fromRouting) {
       workspace.drafts.set(historyAddress, next)
       setEvaluationId(null)
     } else write(next)
     setCaret(next.length)
     input.current?.focus()
-  }, [write, evaluating, workspace, historyAddress])
+  }, [write, fromRouting, workspace, historyAddress])
 
   const sendDirectPrompt = useCallback(async (text: string) => {
     const trimmed = text.trim()
@@ -486,8 +528,8 @@ export function PulsePanel({ t, workspace, open, genui }: {
     const el = input.current
     if (!el || page !== 'feed') return
     el.focus({ preventScroll: true })
-    if (evaluating) el.setSelectionRange(el.value.length, el.value.length)
-  }, [page, address, !!data, evaluating])
+    if (fromRouting) el.setSelectionRange(el.value.length, el.value.length)
+  }, [page, address, !!data, fromRouting])
 
   // Auto-grow textarea height smoothly up to its CSS max-height.
   useLayoutEffect(() => {
@@ -504,12 +546,11 @@ export function PulsePanel({ t, workspace, open, genui }: {
     const submission = item?.text === text ? item : { text, id: crypto.randomUUID() }
     workspace.pending.set(address, submission)
     setSending(true)
-    const ok = await request(evaluating ? {
-      ...(evaluationId && data?.entries.some(e => e.id === evaluationId && e.state === 'failed') && { replaces: evaluationId }),
-      op: 'evaluate', id: submission.id, evaluation: t('insight.language') === 'zh' ? 'zh' : 'en', text,
+    const ok = await request(fromRouting ? {
+      op: 'trigger_system', systemEvent: 'evaluate_routes', language: t('insight.language') === 'en' ? 'en' : 'zh',
+      id: submission.id, text, ...(evaluationId && { replaces: evaluationId }),
     } : {
-      op: 'send',
-      id: submission.id,
+      op: 'send', id: submission.id,
       ...(current ? { project: current.project, thread: current.id } : {}),
       ...(reference && { task: reference }),
       text,
@@ -518,7 +559,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
     if (ok) {
       workspace.pending.delete(address)
       if (workspace.drafts.get(address) === draft) write('')
-      if (evaluating) setEvaluationId(null)
+      if (fromRouting) setEvaluationId(null)
       else quote(value => value === reference ? '' : value)
     }
   }
@@ -542,7 +583,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
     ['memory', IconListPenOutlineRegular],
   ] as const
 
-  const sendLabel = t(evaluating ? 'pulse.route.sendEvaluation' : 'pulse.send')
+  const sendLabel = t(fromRouting ? 'pulse.route.trigger' : 'pulse.send')
   const canSend = Boolean(draft.trim()) && !sending && current?.status !== 'stopping'
   const openTasks = data?.tasks?.filter(outstanding) ?? []
   const badgeCount = openTasks.length || selection?.liveCount || selection?.alertCount || 0
@@ -564,7 +605,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
             </button>
           ) : (
             <div className={css.brand}>
-              <OrbitMark size={20} />
+              <span className={css.brandMark}><OrbitMark size={18} /></span>
               <span className={css.brandName}>{t('pulse.brand')}</span>
             </div>
           )}
@@ -577,6 +618,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
             label={t('pulse.title')}
             t={t}
             liveCount={liveThreads.length}
+            openTaskCount={openTasks.length}
           />
         </div>
 
@@ -587,10 +629,12 @@ export function PulsePanel({ t, workspace, open, genui }: {
                 type="button"
                 className={css.focusToggle}
                 aria-pressed={focusOpen}
+                data-live={hasLive || undefined}
+                data-alert={hasAlerts || undefined}
                 aria-label={t(focusOpen ? 'pulse.hideFocus' : 'pulse.showFocus')}
                 onClick={() => setFocusOpen(!focusOpen)}
               >
-                <IconSparkleRegular size={14} />
+                {hasLive ? <span className={css.liveDot} aria-hidden="true" /> : <IconSparkleRegular size={14} />}
                 <span>{t('pulse.task.activity')}</span>
                 {badgeCount > 0 && (
                   <span
@@ -630,7 +674,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
       ) : page !== 'feed' ? (
         <div key={page} id="pulse-page" role="tabpanel" aria-labelledby={`pulse-tab-${page}`} className={css.libraryWrap}>
           {page === 'tasks' ? <PulseBoard t={t} request={request} data={data} projectNames={projectNames} discuss={discuss} focus={focus} open={open} />
-            : page === 'watches' ? <OrbitTriggers t={t} data={data} projectNames={projectNames} request={request} discuss={discuss} />
+            : page === 'watches' ? <OrbitTriggers t={t} data={data} draftEvaluation={draftEvaluation} projectNames={projectNames} request={request} discuss={discuss} />
             : page === 'routes' ? <PulseRoutes t={t} data={data} request={request} onEvaluate={() => draftEvaluation()} />
             : <PulseLibrary
             t={t}
@@ -675,9 +719,27 @@ export function PulsePanel({ t, workspace, open, genui }: {
             <footer ref={composerRef} className={css.composerArea} data-hero={empty || undefined}>
               {empty && (
                 <div className={css.hero}>
-                  <span className={css.heroMark}><OrbitMark size={40} /></span>
+                  <span className={css.heroMark}><OrbitMark size={38} /></span>
                   <h1>{t('pulse.hello')}</h1>
                   <p className={css.heroSub}>{t('pulse.subtitle')}</p>
+                  {((data.workers && data.workers.length > 0) || projects.length > 0) && (
+                    <div className={css.heroReadiness}>
+                      {data.workers && data.workers.length > 0 && (
+                        <span className={css.heroEngines} aria-hidden="true">
+                          {data.workers.filter(w => isHarness(w.id)).slice(0, 8).map(w => (
+                            <span key={w.id} className={css.heroEngineDot} title={w.label}>
+                              <HarnessModelMark harness={w.id as Parameters<typeof HarnessModelMark>[0]['harness']} />
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                      {projects.length > 0 && (
+                        <span className={css.heroWsCount}>
+                          {t('pulse.workspacesConnected').replace('{n}', String(projects.length))}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -724,7 +786,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
                   </div>
                 )}
 
-                {evaluating && (
+                {fromRouting && (
                   <div className={css.threadContext}>
                     <span className={css.threadContextMain}>
                       <IconSparkleRegular size={14} />
@@ -752,7 +814,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
                     rows={empty ? 2 : 1}
                     maxLength={6000}
                     disabled={sending || current?.status === 'stopping'}
-                    aria-label={t(target ? 'pulse.reply' : 'pulse.input')}
+                    aria-label={t(fromRouting ? 'pulse.route.evaluationDraft' : target ? 'pulse.reply' : 'pulse.input')}
                     placeholder={t(target ? 'pulse.reply' : 'pulse.input')}
                     value={draft}
                     onChange={e => {
@@ -797,7 +859,7 @@ export function PulsePanel({ t, workspace, open, genui }: {
 
                 <div className={css.toolbar}>
                   <div className={css.toolbarLeft}>
-                    {!target && !evaluating && (
+                    {!target && (
                       <PulseStrategyPicker
                         t={t}
                         data={data}
@@ -815,10 +877,6 @@ export function PulsePanel({ t, workspace, open, genui }: {
                         {liveThreads.some(th => th.status === 'running') && <span className={css.liveDot} aria-hidden="true" />}
                         <span>{threadSummary}</span>
                       </button>
-                    ) : !target && projects.length > 0 && empty ? (
-                      <span className={css.workspaceHint}>
-                        {t('pulse.workspacesConnected').replace('{n}', String(projects.length))}
-                      </span>
                     ) : null}
                   </div>
 
@@ -835,19 +893,19 @@ export function PulsePanel({ t, workspace, open, genui }: {
                     <Tooltip label={sendLabel} side="top" portal>
                       <button
                         type="button"
-                        className={css.sendBtn}
+                        className={css.sendBtn} data-system={fromRouting || undefined}
                         aria-label={sendLabel}
                         disabled={!canSend}
                         onClick={() => void send()}
                       >
-                        <IconSendOutlineRegular size={16} />
+                        {fromRouting ? <><IconSparkleRegular size={14} />{sendLabel}</> : <IconSendOutlineRegular size={16} />}
                       </button>
                     </Tooltip>
                   </div>
                 </div>
               </div>
 
-              {empty && !evaluating && (
+              {empty && !fromRouting && (
                 <div className={css.examples}>
                   {intro.map(([k, Icon]) => (
                     <button
@@ -909,7 +967,6 @@ interface TranscriptLabels {
 const MessageRow = memo(function MessageRow({
   t,
   entry: e,
-  progress,
   processing,
   goals,
   thread,
@@ -933,7 +990,6 @@ const MessageRow = memo(function MessageRow({
 }: {
   t: Translate
   entry: PulseEntry
-  progress?: PulseView['evaluationProgress']
   goals?: PulseTask[] | undefined
   processing: boolean
   thread?: Thread | undefined
@@ -957,152 +1013,268 @@ const MessageRow = memo(function MessageRow({
 }) {
   const user = e.source === 'user'
   const task = goals?.[0]
-  const evaluationFailed = user && e.evaluation && e.state === 'failed'
-  const hasFooter = Boolean(
-    e.state === 'pending'
-    || e.state === 'failed'
-    || e.receipts?.length
-    || visibleTargets.length
-    || (!user && !target && thread)
-    || !user
-    || user,
+  const system = e.source === 'system'
+  const isWorker = !user && !system && Boolean(thread)
+  const role = user ? 'user' : system ? 'system' : isWorker ? 'worker' : 'router'
+  const evaluationFailed = (system || user) && e.evaluation && e.state === 'failed'
+  const activeGoals = !evaluationFailed ? (goals?.filter(outstanding) ?? []) : []
+  const hasStatusMeta = Boolean(
+    activeGoals.length
+    || evaluationFailed
+    || (e.evaluation && e.source === 'router')
+    || (!evaluationFailed && task?.status === 'blocked' && task.reason)
+    || (!task && e.state === 'pending')
+    || (!evaluationFailed && e.state === 'failed')
+    || e.receipts?.length,
+  )
+  const hasWorkerActions = Boolean(!user && !target && thread)
+  const hasAnswerBody = Boolean(e.text.trim())
+
+  const statusMeta = hasStatusMeta && (
+    <div className={css.msgMetaRow} data-user={user}>
+      {activeGoals.map(g => <TaskState key={g.id} task={g} t={t} named={goals!.length > 1} />)}
+      {evaluationFailed && <button type="button" className={css.receiptChip} onClick={() => draftEvaluation(e)}>
+        <IconListPenOutlineRegular size={13} /> {t('pulse.route.editEvaluation')}
+      </button>}
+      {e.evaluation && (e.source === 'router' || evaluationFailed) && <button type="button" className={css.receiptChip} onClick={() => show('routes')}>
+        {t('pulse.route.viewEvaluation')} <IconRightUpOutlineRegular size={12} />
+      </button>}
+      {evaluationFailed && <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'dismiss', id: e.id })}>
+        {t('pulse.route.closeEvaluation')}
+      </button>}
+      {!evaluationFailed && task?.status === 'blocked' && task.reason && (
+        <small className={css.inlineReason} title={task.reason}>{blockedReason(task.reason, t)}</small>
+      )}
+      {!task && e.state === 'pending' && <small className={css.statusPill} data-status={processing ? 'running' : 'queued'}>{t(processing ? 'orbit.event.processing' : 'orbit.event.pending')}</small>}
+      {!evaluationFailed && e.state === 'failed' && (
+        <>
+          {!task && <small className={css.statusPill} data-status="failed">{t('pulse.failed')}</small>}
+          <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'retry', id: e.id })}>{t('pulse.retry')}</button>
+          <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'dismiss', id: e.id })}>{t('pulse.dismiss')}</button>
+        </>
+      )}
+      {e.receipts?.map(op => (
+        <button
+          key={op}
+          type="button"
+          className={css.receiptChip}
+          onClick={() => show(
+            op === 'write_config' || op === 'update_model'
+              ? 'routes'
+              : op === 'remember' ? 'notes'
+                : op === 'stop' || op === 'steer' || op === 'manage_focus' ? 'threads' : 'watches',
+          )}
+        >
+          <IconCheckOutlineRegular size={13} />
+          <span>{t(`pulse.saved.${op}`)}</span>
+        </button>
+      ))}
+    </div>
+  )
+
+  const dispatchedStrip = visibleTargets.length > 0 && (
+    <div className={css.dispatchedRail} data-user={user}>
+      {visibleTargets.map(th => (
+        <button key={th.id} type="button" className={css.threadLink} onClick={() => focus(th)}>
+          <span className={css.threadLinkIcon}><Worker thread={th} /></span>
+          <span className={css.threadLinkTitle}>{th.title}</span>
+          {multiProject && projectNames.get(th.project) && (
+            <span className={css.scopeTag}>{projectNames.get(th.project)}</span>
+          )}
+          <small className={css.statusPill} data-status={th.status}>{t(`pulse.${th.status}`)}</small>
+        </button>
+      ))}
+    </div>
   )
 
   return (
-    <article className={css.message} data-user={user} data-entry-id={e.id}>
-      {!user && (
-        <div className={css.sender}>
-          <span className={css.senderIcon} data-worker={thread ? true : undefined}>{thread ? <Worker thread={thread} /> : <OrbitMark size={17} />}</span>
-          <strong className={css.senderName}>{thread?.title ?? (e.source === 'router' ? t('pulse.brand') : e.source)}</strong>
-          {thread?.route.model && <span className={css.senderModel}>{thread.route.model}</span>}
-          {multiProject && thread && projectNames.get(thread.project) && (
-            <span className={css.scopeTag}>{projectNames.get(thread.project)}</span>
-          )}
-          <time className={css.senderTime}>{time(e.at)}</time>
-        </div>
-      )}
-
-      {!user && e.process && <SettledProcess t={t} process={e.process} labels={labels} />}
-
+    <article
+      className={css.message}
+      data-user={user}
+      data-role={role}
+      data-entry-id={e.id}
+      data-system={system || undefined}
+    >
       {user ? (
-        <div className={css.userBubble} title={time(e.at)}>{e.text}</div>
-      ) : e.automatic ? <div className={css.answer} style={{ whiteSpace: 'pre-wrap' }}>{e.text}</div> : (
-        <PulseGenuiSurface
-          bridge={genui}
-          threadId={e.thread ?? 'pulse:router'}
-          entryId={e.id}
-          text={e.text}
-          cwd={cwd}
-          fillDraft={fillDraft}
-          sendPrompt={sendPrompt}
-          className={css.answer}
-        >
-          <MarkdownText text={e.text} labels={labels} />
-        </PulseGenuiSurface>
-      )}
-
-      {anchoredThreads && anchoredThreads.length > 0 && (
-        <div className={css.anchoredWorkers}>
-          {anchoredThreads.map(th => (
-            <LiveWorkerCard
-              key={th.id}
-              t={t}
-              thread={th}
-              live={liveThreads?.[th.id]}
-              workspaceName={projectNames.get(th.project)}
-              multiProject={multiProject}
-              anchored
-              labels={labels}
-              focus={focus}
-              stop={stop}
-              open={open}
-            />
-          ))}
-        </div>
-      )}
-
-      {evaluationFailed && (
-        <div className={css.evaluationFailure} role="status">
-          <strong>{t('pulse.route.evaluationFailed')}</strong>
-          <span>{task?.reason ? blockedReason(task.reason, t) : t('pulse.route.legacyFailure')}</span>
-        </div>
-      )}
-
-      {hasFooter && (
-        <div className={css.msgActions} data-user={user}>
-          {e.evaluation && task?.status === 'analyzing'
-            ? <small role="status" className={css.statusPill} data-status="running">
-              {progress && progress.batches > 1
-                ? t('pulse.route.evaluationBatch').replace('{i}', String(progress.batch)).replace('{n}', String(progress.batches))
-                : t('pulse.route.evaluating')}
-            </small>
-            : !evaluationFailed && goals?.filter(outstanding).map(g => <TaskState key={g.id} task={g} t={t} named={goals.length > 1} />)}
-          {evaluationFailed && <button type="button" className={css.receiptChip} onClick={() => draftEvaluation(e)}>
-            <IconListPenOutlineRegular size={13} /> {t('pulse.route.editEvaluation')}
-          </button>}
-          {e.evaluation && (!user || evaluationFailed) && <button type="button" className={css.receiptChip} onClick={() => show('routes')}>
-            {t('pulse.route.viewEvaluation')} <IconRightUpOutlineRegular size={12} />
-          </button>}
-          {evaluationFailed && <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'dismiss', id: e.id })}>
-            {t('pulse.route.closeEvaluation')}
-          </button>}
-          {!evaluationFailed && task?.status === 'blocked' && task.reason && (
-            <small className={css.inlineReason} title={task.reason}>{blockedReason(task.reason, t)}</small>
+        <>
+          <div className={css.userBubble} title={time(e.at)}>{renderUserText(e.text)}</div>
+          {anchoredThreads && anchoredThreads.length > 0 && (
+            <div className={css.anchoredWorkers}>
+              {anchoredThreads.map(th => (
+                <LiveWorkerCard
+                  key={th.id}
+                  t={t}
+                  thread={th}
+                  live={liveThreads?.[th.id]}
+                  workspaceName={projectNames.get(th.project)}
+                  multiProject={multiProject}
+                  anchored
+                  labels={labels}
+                  focus={focus}
+                  stop={stop}
+                  open={open}
+                />
+              ))}
+            </div>
           )}
-          {!task && e.state === 'pending' && <small className={css.statusPill} data-status={processing ? 'running' : 'queued'}>{t(processing ? 'orbit.event.processing' : 'orbit.event.pending')}</small>}
-          {!evaluationFailed && e.state === 'failed' && (
-            <>
-              {!task && <small className={css.statusPill} data-status="failed">{t('pulse.failed')}</small>}
-              <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'retry', id: e.id })}>{t('pulse.retry')}</button>
-              <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'dismiss', id: e.id })}>{t('pulse.dismiss')}</button>
-            </>
+          {evaluationFailed && (
+            <div className={css.evaluationFailure} role="status">
+              <strong>{t('pulse.route.evaluationFailed')}</strong>
+              <span>{task?.reason ? blockedReason(task.reason, t) : e.failure || t('pulse.route.legacyFailure')}</span>
+            </div>
           )}
-          {e.receipts?.map(op => (
-            <button
-              key={op}
-              type="button"
-              className={css.receiptChip}
-              onClick={() => show(
-                op === 'write_config' || op === 'update_model'
-                  ? 'routes'
-                  : op === 'remember' ? 'notes'
-                    : op === 'stop' || op === 'steer' || op === 'manage_focus' ? 'threads' : 'watches',
-              )}
-            >
-              <IconCheckOutlineRegular size={13} />
-              <span>{t(`pulse.saved.${op}`)}</span>
-            </button>
-          ))}
-          {visibleTargets.map(th => (
-            <button key={th.id} type="button" className={css.threadLink} onClick={() => focus(th)}>
-              <Worker thread={th} />
-              <span className={css.threadLinkTitle}>{th.title}</span>
-              {multiProject && projectNames.get(th.project) && (
-                <span className={css.scopeTag}>{projectNames.get(th.project)}</span>
-              )}
-              <small className={css.statusPill} data-status={th.status}>{t(`pulse.${th.status}`)}</small>
-            </button>
-          ))}
-          {!user && !target && thread && (
-            <button type="button" className={css.ghostBtn} onClick={() => focus(thread)}>{t('pulse.follow')}</button>
-          )}
-          {!user && !target && thread && active(thread.status) && thread.status !== 'stopping' && (
-            <button type="button" className={css.ghostBtn} onClick={() => stop(thread.id)}>{t('pulse.stop')}</button>
-          )}
-          {!user && !target && thread?.session && (
-            <button type="button" className={css.ghostBtn} onClick={() => open(thread.session!)}>
-              <span>{t('pulse.open')}</span>
-              <IconRightUpOutlineRegular size={13} />
-            </button>
-          )}
-          <span className={css.hoverActions}>
+          {dispatchedStrip}
+          {statusMeta}
+          <div className={css.userFoot}>
+            <time className={css.userTime}>{time(e.at)}</time>
             <CopyButton text={e.text} t={t} />
-          </span>
+          </div>
+        </>
+      ) : (
+        <div className={isWorker ? css.workerCard : system ? css.systemCard : css.routerTurn}>
+          <div className={css.sender}>
+            <span className={css.senderIcon} data-worker={isWorker || undefined} data-system={system || undefined}>
+              {thread ? <Worker thread={thread} /> : system ? <IconSparkleRegular size={14} /> : <OrbitMark size={16} />}
+            </span>
+            {thread && !target ? (
+              <button type="button" className={css.senderTitleBtn} onClick={() => focus(thread)}>
+                <strong className={css.senderName}>{thread.title}</strong>
+              </button>
+            ) : (
+              <strong className={css.senderName}>{thread?.title ?? (system ? t('orbit.system') : e.source === 'router' ? t('pulse.brand') : e.source)}</strong>
+            )}
+            {system && <span className={css.scopeTag}>{t(e.systemEvent === 'initialize_routes' ? 'orbit.initialize' : 'pulse.route.refresh')}</span>}
+            {thread?.route.model ? (
+              <span className={css.senderModel}>{thread.route.model}</span>
+            ) : !system && e.process?.model ? (
+              <span className={css.senderModel}>{e.process.model}</span>
+            ) : null}
+            {multiProject && thread && projectNames.get(thread.project) && (
+              <span className={css.scopeTag}>{projectNames.get(thread.project)}</span>
+            )}
+            {isWorker && thread && (
+              <span className={css.statusPill} data-status={thread.status}>{t(`pulse.${thread.status}`)}</span>
+            )}
+            <time className={css.senderTime}>{time(e.at)}</time>
+          </div>
+
+          {e.process && <SettledProcess t={t} process={e.process} labels={labels} />}
+
+          {hasAnswerBody && (
+            system || e.automatic ? (
+              <div className={css.answer} data-plain="true">{e.text}</div>
+            ) : (
+              <PulseGenuiSurface
+                bridge={genui}
+                threadId={e.thread ?? 'pulse:router'}
+                entryId={e.id}
+                text={e.text}
+                cwd={cwd}
+                fillDraft={fillDraft}
+                sendPrompt={sendPrompt}
+                className={css.answer}
+              >
+                <MarkdownText text={e.text} labels={labels} />
+              </PulseGenuiSurface>
+            )
+          )}
+
+          {anchoredThreads && anchoredThreads.length > 0 && (
+            <div className={css.anchoredWorkers}>
+              {anchoredThreads.map(th => (
+                <LiveWorkerCard
+                  key={th.id}
+                  t={t}
+                  thread={th}
+                  live={liveThreads?.[th.id]}
+                  workspaceName={projectNames.get(th.project)}
+                  multiProject={multiProject}
+                  anchored
+                  labels={labels}
+                  focus={focus}
+                  stop={stop}
+                  open={open}
+                />
+              ))}
+            </div>
+          )}
+
+          {evaluationFailed && (
+            <div className={css.evaluationFailure} role="status">
+              <strong>{t('pulse.route.evaluationFailed')}</strong>
+              <span>{task?.reason ? blockedReason(task.reason, t) : e.failure || t('pulse.route.legacyFailure')}</span>
+            </div>
+          )}
+
+          {dispatchedStrip}
+          {statusMeta}
+
+          {(hasWorkerActions || hasAnswerBody) && (
+            <div className={css.msgActions} data-user="false" data-has-controls={hasWorkerActions || undefined}>
+              {hasWorkerActions && thread && (
+                <button type="button" className={css.ghostBtn} onClick={() => focus(thread)}>{t('pulse.follow')}</button>
+              )}
+              {hasWorkerActions && thread && active(thread.status) && thread.status !== 'stopping' && (
+                <button type="button" className={css.ghostBtn} onClick={() => stop(thread.id)}>{t('pulse.stop')}</button>
+              )}
+              {hasWorkerActions && thread?.session && (
+                <button type="button" className={css.ghostBtn} onClick={() => open(thread.session!)}>
+                  <span>{t('pulse.open')}</span>
+                  <IconRightUpOutlineRegular size={13} />
+                </button>
+              )}
+              {hasAnswerBody && (
+                <span className={css.hoverActions}>
+                  <CopyButton text={e.text} t={t} />
+                </span>
+              )}
+            </div>
+          )}
         </div>
       )}
     </article>
   )
 })
+
+function LiveRouterTurn({ t, labels, live, fallback }: {
+  t: Translate
+  labels: TranscriptLabels
+  live: PulseLiveRouter | undefined
+  fallback?: PulseView['activeRouter']
+}) {
+  const modelName = live?.model ?? fallback?.name
+  return (
+    <article className={css.message} data-user="false" data-role="router" data-streaming="true">
+      <div className={css.routerTurn}>
+        <div className={css.sender}>
+          <span className={css.senderIcon} data-live="true"><OrbitMark size={16} /></span>
+          <strong className={css.senderName}>{t('pulse.brand')}</strong>
+          {modelName && <span className={css.senderModel}>{modelName}</span>}
+          <span className={css.liveTag}>
+            <span className={css.liveDot} aria-hidden="true" />
+            {t('pulse.liveStream')}
+          </span>
+        </div>
+        <ProcessDisclosure
+          t={t}
+          running
+          startedAt={live?.startedAt}
+          phase={live?.phase ?? 'thinking'}
+          reasoning={live?.reasoning ?? ''}
+          steps={live?.steps ?? []}
+          model={live?.model ?? fallback?.name}
+          effort={live?.effort ?? fallback?.effort}
+          labels={labels}
+        />
+        {live?.replyPreview ? (
+          <div className={css.answer}>
+            <MarkdownText text={live.replyPreview} streaming labels={labels} />
+          </div>
+        ) : null}
+      </div>
+    </article>
+  )
+}
 
 const EMPTY_THREADS: readonly Thread[] = []
 
@@ -1223,69 +1395,56 @@ const Transcript = memo(function Transcript({
               </div>
             )}
             {!entries.length && <p className={css.blank}>{t('pulse.noHistory')}</p>}
-            {entries.map(e => {
+            {entries.map((e, index) => {
+              const prev = index > 0 ? entries[index - 1] : undefined
+              const showDateDivider = prev && dayKey(e.at) !== dayKey(prev.at)
               const thread = e.thread ? byId.get(e.thread) : undefined
               const anchoredThreads = anchoredByEntry.get(e.id)
               const visibleTargets = targetsByEntry.get(e.id) ?? EMPTY_THREADS
               const cwd = (e.project ? projectPaths.get(e.project) : undefined)
                 ?? (thread?.project ? projectPaths.get(thread.project) : undefined)
               return (
-                <MessageRow
-                  key={e.id}
-                  t={t}
-                  entry={e}
-                  progress={data.evaluationProgress?.id === e.id ? data.evaluationProgress : undefined}
-                  draftEvaluation={draftEvaluation}
-                  goals={goals.get(e.id)}
-                  processing={Boolean(data.processing?.includes(e.id))}
-                  thread={e.source === 'router' ? undefined : thread}
-                  visibleTargets={visibleTargets}
-                  anchoredThreads={anchoredThreads}
-                  liveThreads={anchoredThreads?.length ? liveThreads : undefined}
-                  target={target}
-                  projectNames={projectNames}
-                  cwd={cwd}
-                  multiProject={multiProject}
-                  labels={labels}
-                  genui={genui}
-                  fillDraft={fillDraft}
-                  sendPrompt={sendPrompt}
-                  request={request}
-                  show={show}
-                  focus={focus}
-                  stop={stop}
-                  open={open}
-                />
+                <Fragment key={e.id}>
+                  {showDateDivider && (
+                    <div className={css.dayDivider} role="separator" aria-label={formatDayDivider(e.at, t)}>
+                      <span>{formatDayDivider(e.at, t)}</span>
+                    </div>
+                  )}
+                  <MessageRow
+                    t={t}
+                    entry={e}
+                    draftEvaluation={draftEvaluation}
+                    goals={goals.get(e.id)}
+                    processing={Boolean(data.processing?.includes(e.id))}
+                    thread={e.source === 'router' ? undefined : thread}
+                    visibleTargets={visibleTargets}
+                    anchoredThreads={anchoredThreads}
+                    liveThreads={anchoredThreads?.length ? liveThreads : undefined}
+                    target={target}
+                    projectNames={projectNames}
+                    cwd={cwd}
+                    multiProject={multiProject}
+                    labels={labels}
+                    genui={genui}
+                    fillDraft={fillDraft}
+                    sendPrompt={sendPrompt}
+                    request={request}
+                    show={show}
+                    focus={focus}
+                    stop={stop}
+                    open={open}
+                  />
+                  {e.source === 'user' && e.evaluation && e.state === 'failed' && e.process && (
+                    <article className={css.message} data-user="false"><SettledProcess t={t} labels={labels} process={e.process} /></article>
+                  )}
+                </Fragment>
               )
             })}
           </div>
 
-          {/* Live Router streaming turn (thinking + find/models/inspect/research steps + streaming reply) */}
-          {(data.busy || data.live?.router) && (
+          {(data.live?.router || data.busy) && (
             <div className={css.liveRegion}>
-              <article className={css.message} data-user="false" data-streaming="true">
-                <div className={css.sender}>
-                  <span className={css.senderIcon}><OrbitMark size={17} /></span>
-                  <strong className={css.senderName}>{t('pulse.brand')}</strong>
-                  <span className={css.liveTag}>{t('pulse.liveStream')}</span>
-                </div>
-                <ProcessDisclosure
-                  t={t}
-                  running
-                  startedAt={data.live?.router?.startedAt}
-                  phase={data.live?.router?.phase ?? 'thinking'}
-                  reasoning={data.live?.router?.reasoning ?? ''}
-                  steps={data.live?.router?.steps ?? []}
-                  model={data.live?.router?.model ?? data.activeRouter?.name}
-                  effort={data.live?.router?.effort ?? data.activeRouter?.effort}
-                  labels={labels}
-                />
-                {data.live?.router?.replyPreview ? (
-                  <div className={css.answer}>
-                    <MarkdownText text={data.live.router.replyPreview} streaming labels={labels} />
-                  </div>
-                ) : null}
-              </article>
+              <LiveRouterTurn t={t} labels={labels} live={data.live?.router} fallback={data.activeRouter} />
             </div>
           )}
 

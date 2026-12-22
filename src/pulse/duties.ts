@@ -4,6 +4,10 @@ import { routeWeights } from './route-policy.ts'
 
 export const presetIds = ['routine', 'writing', 'code', 'ui', 'research', 'data', 'general'] as const
 export type PresetId = typeof presetIds[number]
+/** Preset labels in the Chinese routing editor. */
+export const zhDutyNames: Record<PresetId, string> = {
+  routine: '轻量事务', writing: '文案写作', code: '软件开发', ui: 'UI 设计', research: '深度调研', data: '数据分析', general: '通用兜底',
+}
 export const maxDuties = 16
 export const dutyDescriptionLimit = 320
 export const defaults = {

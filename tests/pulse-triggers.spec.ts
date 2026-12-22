@@ -1,3 +1,4 @@
+import { scriptedSession } from './pulse-native-fixture.ts'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -29,7 +30,7 @@ function fixture(c: CreateTrigger, respond: (input: { approved: boolean; evidenc
     deliveries.push(...job.take().map(m => m.text)); return '已核对'
   } })
   const port: RouterPort = { projects: () => projects, prepare: async () => ({ provider: 'deepseek', model: route.model, routes: [route], hints: [{ ...route, i: 0 }] }),
-    infer: async (_p, _m, _system, text) => { calls.push(text); return JSON.stringify(await respond(JSON.parse(text))) } }
+    runSession: scriptedSession(async text => { calls.push(text); return JSON.stringify(await respond(JSON.parse(text))) }) }
   store.commit(s => {
     addTrigger(s, c, projects, Date.now())
     const r = s.rules[0]!
@@ -39,7 +40,7 @@ function fixture(c: CreateTrigger, respond: (input: { approved: boolean; evidenc
     }
     enqueueEvent(s, r, Date.now(), r.source === 'mail' ? { from: 'test@example.com', subject: secret } : undefined)
   })
-  const engine = new PulseEngine(store, ext, port, { batchMs: 2, workers: 0, timeoutMs: 2000, steps: 4 })
+  const engine = new PulseEngine(store, ext, port, { batchMs: 2, workers: 0, timeoutMs: 2000 })
   cleanup.push(async () => { await engine.dispose(); rmSync(dir, { recursive: true, force: true }) })
   return { engine, calls, deliveries, store }
 }

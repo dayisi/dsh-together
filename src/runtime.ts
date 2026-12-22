@@ -13,7 +13,10 @@ import { beginHandoffDelivery } from './handoff-delivery.ts'
 
 import { SESSION_QUERY_TOOL } from './session-query-tool.ts'
 import { modelReferenceMessage, originalReferenceMessage } from './session-mentions.ts'
+import { isOrbitAgent } from './pulse/native-session.ts'
 import { productApproval } from './approval-origin.ts'
+import { formatApprovalReason } from './approval-copy.ts'
+import { resolveApprovalLocale } from './auto-approve.ts'
 import { sharedToolTitle } from './tool-titles.ts'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -26,7 +29,7 @@ import type {} from '@deepseek-ai/dsh-attachment'
 import { ToolCallId, type UserMessage, type GenerateOptions, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { NativeCommandDirectory } from './command-directory.ts'
-import { clearCompaction, currentThread, isCompactMode, type NativeCommand } from './session-commands.ts'
+import { clearCompaction, currentThread, isCompactMode, type CommandDiscovery, type NativeCommand } from './session-commands.ts'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import type {} from '@deepseek-ai/dsh-user-approval'
@@ -68,7 +71,7 @@ import { attachmentPathNote, saveTurnImages } from './image-files.ts'
 import { lookupDshSkill, managedSkillMarkdown, materializeDshSkill, readDshSkill } from './skill-access.ts'
 import { boundSummary, summarizeHandoffPrompt } from './summarize.ts'
 import { NativeHandoffCompaction } from './native-handoff.ts'
-import { assertDshToolAdmission, dshToolCatalog, executeDshTool, isAgentTeamEnabled, resolveDshToolAdmission, syncAgentTeamMode } from './shared-tool-catalog.ts'
+import { assertDshToolAdmission, dshToolCatalog, executeDshTool, isAgentTeamEnabled, resolveDshToolAdmission, StepAdmission, syncAgentTeamMode } from './shared-tool-catalog.ts'
 import { SharedToolLease, publishTurnManifest, runAdmittedTurn, sharedPlanExitNote, type NativeToolSelection } from './shared-tool-turn.ts'
 import { recordOpenFile } from './shared-tools.ts'
 import { DshTurnProjector } from './projector.ts'
@@ -480,10 +483,12 @@ function describeFailure(error: unknown): string {
 }
 
 export class FederatedHarnessRuntime extends Service {
+  private liveAgents: Pick<Context['agents'], 'get'> | undefined
   private readonly accounts = { codex: new AccountGate(), claude: new AccountGate() }
 
   private async forgetAccount(id: 'codex' | 'claude') {
     await this.providers.get(id)?.prepareAccountSwitch?.()
+    this.invalidateCommandPreviews(id)
     await this.catalog?.forget(id)
   }
 
@@ -678,6 +683,49 @@ export class FederatedHarnessRuntime extends Service {
     readonly prompt: string
   }>()
 
+  /** Discard metadata from a superseded CLI or account without changing the conversation. */
+  invalidateCommandPreviews(harness: ExternalHarnessId): void {
+    this.directory?.invalidatePreviews(harness)
+  }
+
+  /** @returns Registered aliases for the selected workspace and engine, without starting a turn. */
+  async discoverCommands(sessionId: string, expected: string): Promise<CommandDiscovery | null> {
+    const agent = this.liveAgents?.get(SessionId(sessionId))
+    const cwd = agent?.session.header.cwd
+    const directory = this.directory
+    if (!agent || !cwd || !directory || isFederatedMember(agent.session) || isOrbitAgent(agent)) return null
+    const state = await this.state.read(agent.session)
+    const harness = state.selected.harness
+    if (this.disposedAgents.has(agent) || harness === 'dsh' || harness !== expected) return null
+    const provider = this.providers.get(harness)
+    const list = provider?.listCommands?.bind(provider)
+    if (!list) return null
+    // Check the external profile before reusing a preview, not just before launching a new probe.
+    return this.withAccount(harness, async () => {
+      if (await this.state.read(agent.session) !== state || this.directory !== directory
+        || this.liveAgents?.get(agent.session.id) !== agent || this.providers.get(harness) !== provider) return null
+      return directory.discover(agent, state, signal => list(cwd, signal))
+    })
+  }
+
+  /** Resolve the workspace from the retained session, never from a client-supplied path. */
+  async nativeSkills(sessionId: string) {
+    const agent = this.liveAgents?.get(SessionId(sessionId))
+    if (!agent || !agent.session.header.cwd || isFederatedMember(agent.session) || this.disposedAgents.has(agent)) return []
+    const { selected: { harness } } = await this.state.read(agent.session)
+    if (harness === 'dsh') return []
+    const provider = this.providers.get(harness)
+    const list = provider?.listSkills?.bind(provider)
+    if (!list) return []
+    const cwd = agent.session.header.cwd
+    return this.withAccount(harness, async () => {
+      const skills = await list(cwd)
+      if (this.disposedAgents.has(agent) || this.liveAgents?.get(agent.session.id) !== agent || this.providers.get(harness) !== provider
+        || (await this.state.read(agent.session)).selected.harness !== harness) return []
+      return skills
+    })
+  }
+
   /** @returns Display-only outgoing diagnostics for the requested Session turn. */
   instructionTraces(sessionId: string, turn: number): Promise<readonly InstructionTrace[]> {
     return readInstructionTraces(federatedRoot(this.config.handoffRoot), sessionId, turn)
@@ -697,7 +745,7 @@ export class FederatedHarnessRuntime extends Service {
    * @returns The changed live projection, or null for any other step.
    */
   memberActivity(sessionId: string, turn: number, step: number, after: number): MemberActivitySnapshot | null {
-    const agent = this.ctx.agents.get(SessionId(sessionId))
+    const agent = this.liveAgents?.get(SessionId(sessionId))
     const active = agent === undefined ? undefined : this.memberActivities.get(agent)
     return active?.turn === turn && active.step === step ? active.activity.snapshot(after) : null
   }
@@ -731,6 +779,11 @@ export class FederatedHarnessRuntime extends Service {
   constructor(ctx: Context, private readonly config: FederatedHarnessRuntimeConfig) {
     super(ctx, 'federatedHarness')
     this.catalog = config.catalog
+    ctx.inject(['agents'], scope => {
+      const agents = scope.agents
+      this.liveAgents = agents
+      scope.effect(() => () => { if (this.liveAgents === agents) this.liveAgents = undefined })
+    })
     ctx.isolate('compaction').inject(['tokenMeter'], (scope) => {
       const engine = new NativeHandoffCompaction(scope)
       this.nativeCompaction = engine
@@ -783,6 +836,7 @@ export class FederatedHarnessRuntime extends Service {
       this.toolRequestPoller = undefined
     }, 'federated-harness: shared tool request poller')
     ctx.effect(() => ctx.on('agent/created', async ({ agent, signal }) => {
+      if (isOrbitAgent(agent)) return
       try {
         if (agent.session.header.parentSession === undefined) {
           const teamMode = readRemoteBridgeSettings(this.config.remoteSettingsPath).agentTeamMode ?? DEFAULT_AGENT_TEAM_MODE
@@ -977,6 +1031,7 @@ export class FederatedHarnessRuntime extends Service {
       this.providers.set(provider.info.id, provider)
       return async () => {
         if (this.providers.get(provider.info.id) === provider) {
+          this.invalidateCommandPreviews(provider.info.id)
           this.providers.delete(provider.info.id)
         }
         // Unloading a provider stops the product work it still drives: a turn
@@ -1321,9 +1376,16 @@ export class FederatedHarnessRuntime extends Service {
       this.config.autoApprovePresets,
     )
   }
-  private interaction(agent: Agent, callIdFor: (nativeId: string) => ToolCallId | undefined, memberWithoutApproval = false): HarnessInteractionBridge {
+  private interaction(
+    agent: Agent,
+    harness: ExternalHarnessId,
+    callIdFor: (nativeId: string) => ToolCallId | undefined,
+    memberWithoutApproval = false,
+  ): HarnessInteractionBridge {
     return {
       approve: async (input) => {
+        const current = this.permission(agent.session)
+        if (current.sandbox === 'danger-full-access' && current.approval === 'never') return true
         if (memberWithoutApproval) return false
         // The provider already published this call from its own item stream
         // before it asked. Publishing it again here is what let one native call
@@ -1332,11 +1394,18 @@ export class FederatedHarnessRuntime extends Service {
         const approval = this.ctx.get('approval')
         if (approval === undefined) return false
         const callId = callIdFor(input.nativeCallId)
+        const reason = formatApprovalReason({
+          locale: resolveApprovalLocale(this.ctx),
+          harness,
+          toolName: input.toolName,
+          arguments: input.arguments,
+          ...(input.reason === undefined ? {} : { rawReason: input.reason }),
+        })
         const outcome = await approval.request(productApproval({
           agent,
           toolName: input.toolName,
           ...(callId === undefined ? {} : { callId }),
-          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          reason,
           signal: input.signal,
         }, { bridgeRead: input.bridgeRead, action: actionText(input.arguments, Infinity) }))
         return outcome === 'allowed-once'
@@ -1437,7 +1506,7 @@ export class FederatedHarnessRuntime extends Service {
     payload: PreStepPayload,
     next: () => Promise<PreStepDecision>,
   ): Promise<PreStepDecision> {
-    if (isFederatedMember(payload.agent.session)) return next()
+    if (isOrbitAgent(payload.agent) || isFederatedMember(payload.agent.session)) return next()
     let state = await this.state.read(payload.agent.session)
     if (this.state.isUnpersisted(payload.agent.session)) {
       const recovered = inheritedHarnessSelection(payload.agent.session, this.providers, state.selected.mode)
@@ -1491,10 +1560,9 @@ export class FederatedHarnessRuntime extends Service {
     const command = incoming?.source.kind === 'federated-command' ? incoming.source : undefined
     const coreEdit = this.ctx.get('messageEdit')?.pending(payload.agent.session) !== undefined
     if (command) {
-      const bound = currentThread(state, command.harness, Number(payload.agent.session.seq))
       const text = incoming ? userMessageText([incoming]) : ''
-      if (coreEdit || payload.messages.length !== 1 || bound?.nativeSessionId !== command.session
-        || !bound.commands?.some(row => row.name === command.name)
+      if (coreEdit || payload.messages.length !== 1
+        || !this.directory?.accepts(payload.agent, state, command.harness, command.session, command.name)
         || !(text === `/${command.name}` || (text.startsWith(`/${command.name}`) && /\s/u.test(text[command.name.length + 1] ?? '')))) {
         throw new Error('This native command no longer belongs to the active thread. Pick it again.')
       }
@@ -1629,8 +1697,13 @@ export class FederatedHarnessRuntime extends Service {
       ? payload.agent.session.deriveMessages().length
       : 0
     const freshOnEmptySession = binding === undefined && priorHistory === 0
-    const needsHandoff = !freshOnEmptySession
-      && (state.handoffRequired === true || binding === undefined)
+    const pendingHandoff = !freshOnEmptySession && (state.handoffRequired === true || binding === undefined)
+    // A native slash command must not consume a pending handoff or run a source summary.
+    // Keep the command's own result and deliver context on the next ordinary prompt.
+    const needsHandoff = pendingHandoff && !command
+    const commitBinding = (value: HarnessBinding) => pendingHandoff && command
+      ? this.state.bindAllocated(payload.agent.session, harness, value, true)
+      : this.state.bind(payload.agent.session, harness, value, !!rotate)
     const handoffDirectory = this.state.handoffDirectoryFor(cwd, payload.agent.session.id)
     const images = await this.collectImages(decision.messages, payload.signal)
     // Vision alone cannot place an image in a document: the bytes also land as
@@ -1952,19 +2025,16 @@ export class FederatedHarnessRuntime extends Service {
         // off to a fresh one. The settled turn re-commits the full binding.
         persistBinding: async early => {
           nativeTaskSource = early.nativeSessionId
-          if (!rotate) await this.state.bindAllocated(payload.agent.session, harness, early, handoff !== undefined)
+          if (!rotate) await this.state.bindAllocated(payload.agent.session, harness, early, pendingHandoff)
         },
         onPromptAccepted: async accepted => {
           nativeTaskSource = accepted.nativeSessionId
-          await this.state.bind(payload.agent.session, harness, {
-            ...accepted,
-            projectedEvents: Number(payload.agent.session.seq),
-          }, !!rotate)
+          await commitBinding({ ...accepted, projectedEvents: Number(payload.agent.session.seq) })
         },
         onBinding: early => {
           if (rotate) return
           nativeTaskSource = early.nativeSessionId
-          void this.state.bind(payload.agent.session, harness, early).catch((error: unknown) => {
+          void commitBinding(early).catch((error: unknown) => {
             this.ctx.logger.warn(
               'federated-harness: could not persist the early %s binding: %s',
               harness,
@@ -1974,7 +2044,7 @@ export class FederatedHarnessRuntime extends Service {
         },
         ...(projectedItems === undefined ? {} : { codexProjectedItemIds: projectedItems }),
         signal: payload.signal,
-        interaction: this.interaction(payload.agent, id => projector.callIdFor(id)),
+        interaction: this.interaction(payload.agent, harness, id => projector.callIdFor(id)),
         sharedToolResults: {
           receipts: new SharedToolReceipts(handoffDirectory, sessionKey,
             () => payload.agent.session.snapshotEvents().findLast(event => event.type === 'turn/start')?.data.turn ?? 0),
@@ -2045,11 +2115,11 @@ export class FederatedHarnessRuntime extends Service {
       projector.finish()
       // The log position is what a later rewind is measured against: a log
       // that sits below it no longer holds the turns this thread produced.
-      const settled = await this.state.bind(payload.agent.session, harness, {
+      const settled = await commitBinding({
         ...result.binding,
         ...(advertised?.thread === result.binding.nativeSessionId && { commands: advertised.rows }),
         projectedEvents: Number(payload.agent.session.seq),
-      }, !!rotate)
+      })
       this.syncCommands(payload.agent, settled)
       payload.signal.throwIfAborted()
       for (const extension of [...this.extensionPrompts.values()]) {
@@ -2258,7 +2328,7 @@ export class FederatedHarnessRuntime extends Service {
           // The final await propagates failure; handle rejection while native work is still running.
           void bindingWrite.catch((error: unknown) => { this.ctx.logger.warn('federated-harness: member binding write failed: %s', String(error)) })
         },
-        signal, interaction: this.interaction(agent,
+        signal, interaction: this.interaction(agent, harness,
           id => position === undefined ? undefined : ToolCallId(memberToolCallId(position.turn, position.step, id)),
           snapshot.member.permissionMode !== undefined && permission.approval === 'never'),
         emit: event => {
@@ -2473,6 +2543,7 @@ export class FederatedHarnessRuntime extends Service {
         // 自动注入组不受共享开关约束。
         const outcome = await executeGoalUpdate(this.ctx as unknown as ServiceLookup, {
           agent: turn.agent,
+          ...(turn.lease.admission instanceof StepAdmission ? { toolSet: turn.lease.admission } : {}),
           args: request.arguments ?? {},
           signal: turn.signal ?? new AbortController().signal,
           callId: `dsh-shared-${request.id}`,
@@ -2497,6 +2568,7 @@ export class FederatedHarnessRuntime extends Service {
         tool: request.tool,
         args: request.arguments ?? {},
         agent: turn.agent,
+        ...(turn.lease.admission instanceof StepAdmission ? { toolSet: turn.lease.admission } : {}),
         signal: turn.signal ?? new AbortController().signal,
         callId: `dsh-shared-${request.id}`,
       })
@@ -2528,8 +2600,10 @@ export class FederatedHarnessRuntime extends Service {
         name: request.tool,
         arguments: request.arguments ?? {},
         agent: turn.agent,
-        // Static global-pointer calls retain the original no-toolSet semantics.
-        ...(request.source === 'session-bound' ? { toolSet: turn.lease.admission } : {}),
+        // Static global-pointer calls retain the original no-toolSet semantics on DSH 0.2,
+        // while DSH 0.3+ dispatches against the captured turn step.
+        ...(request.source === 'session-bound' || turn.lease.admission instanceof StepAdmission
+          ? { toolSet: turn.lease.admission } : {}),
         signal: turn.signal ?? controller.signal,
         callId: `dsh-shared-${request.id}`,
       })
@@ -2978,13 +3052,22 @@ export class FederatedHarnessRuntime extends Service {
         signal: controller.signal,
         interaction: {
           approve: async (ask) => {
+            const current = this.permission(input.agent.session)
+            if (current.sandbox === 'danger-full-access' && current.approval === 'never') return true
             const approval = this.ctx.get('approval')
             if (approval === undefined) return false
+            const reason = formatApprovalReason({
+              locale: resolveApprovalLocale(this.ctx),
+              harness: input.source.harness,
+              toolName: ask.toolName,
+              arguments: ask.arguments,
+              ...(ask.reason === undefined ? {} : { rawReason: ask.reason }),
+            })
             const outcome = await approval.request(productApproval({
               agent: input.agent,
               toolName: ask.toolName,
               callId: ToolCallId(`${input.source.harness}:${ask.nativeCallId}`),
-              ...(ask.reason === undefined ? {} : { reason: ask.reason }),
+              reason,
               signal: ask.signal,
             }, { bridgeRead: ask.bridgeRead, action: actionText(ask.arguments, Infinity) }))
             return outcome === 'allowed-once'

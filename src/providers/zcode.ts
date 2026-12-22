@@ -21,6 +21,7 @@ import type {
   RemoteMcpInjection,
 } from '../contracts.ts'
 import { zcodePermissionModeFor } from '../permissions.ts'
+import { evaluateWorkspacePermission } from '../workspace-permission.ts'
 import {
   attachTurnUsage,
   timelineHasText,
@@ -912,6 +913,10 @@ class ZcodeCore {
         reason: 'Rejected: this turn is no longer watched by DeepSeek Harness.',
       }
     }
+    if (turn.request.orbit) {
+      const allowed = !turn.request.signal.aborted && turn.request.orbit.tools.some(t => request.toolName === `mcp__orbit__${t.name}`)
+      return allowed ? { decision: 'allow' } : { decision: 'deny', reason: 'Tool is not part of this Orbit session.' }
+    }
     // The model stream already published this call before the ask; publishing
     // it again is what keeps the ask anchored to a row when the stream's own
     // event never arrived, and the projector ignores the duplicate.
@@ -933,6 +938,20 @@ class ZcodeCore {
     // Should a delegation still ask, the member policy answers it without the approval UI.
     if (turn.request.allowSubagents === false && ZCODE_DELEGATION_TOOLS.includes(request.toolName)) {
       return { decision: 'deny', reason: 'This DeepSeek Harness team member may not launch its own subagents.' }
+    }
+    const permission = turn.request.permission
+    if (permission.sandbox === 'danger-full-access' && permission.approval === 'never') {
+      return { decision: 'allow' }
+    }
+    if (permission.sandbox === 'read-only') {
+      const verdict = evaluateWorkspacePermission({
+        permission,
+        cwd: turn.request.cwd,
+        toolName: request.toolName,
+        arguments: request.input,
+      })
+      if (verdict.decision === 'allow') return { decision: 'allow' }
+      if (verdict.decision === 'deny') return { decision: 'deny', reason: verdict.reason }
     }
     const allowed = await Promise.race([
       turn.request.interaction.approve({
@@ -1087,6 +1106,10 @@ class ZcodeCore {
   }
 
   async runTurn(request: HarnessTurnRequest): Promise<HarnessTurnResult> {
+    const { orbit } = request
+    if (orbit && (request.binding || request.continuation || request.importHistory || request.remoteMcp || request.federatedMcp || (orbit.tools.length && !orbit.endpoint))) {
+      throw new Error('Orbit requires an isolated ZCode session')
+    }
     // The app-server has no session-local append field. Snapshot the compatibility
     // text before opening the thread; never edit the user's shared AGENTS.md.
     const promptPrefix = [request.unifiedPrompt, request.customSystemPrompt]
@@ -1115,7 +1138,9 @@ class ZcodeCore {
     // tools): the create/resume params accept stdio servers with `isolation:
     // 'session'`, so no workspace file needs to exist for it and nothing leaks
     // into sessions the user runs themselves.
-    const federatedServers = request.federatedMcp === undefined ? [] : [{
+    const federatedServers = orbit?.endpoint ? [{
+      name: 'orbit', type: 'http', url: orbit.endpoint.url, headers: orbit.endpoint.headers, isolation: 'session',
+    }] : request.federatedMcp === undefined ? [] : [{
       name: 'dsh_federated',
       command: request.federatedMcp.command,
       args: [...request.federatedMcp.args],
@@ -1125,7 +1150,10 @@ class ZcodeCore {
     // A configured member must not delegate on its own: ZCode drops its
     // subagent tools from a session given them in `toolDenylist`, on create
     // and on every resume.
-    const toolPolicy = request.allowSubagents === false ? { toolDenylist: [...ZCODE_DELEGATION_TOOLS] } : {}
+    const toolPolicy = orbit ? {
+      titleGenerationEnabled: false, persistence: 'deferred',
+      toolAllowlist: orbit.tools.length ? orbit.tools.map(tool => `mcp__orbit__${tool.name}`) : ['mcp__orbit__no_tools'],
+    } : request.allowSubagents === false ? { toolDenylist: [...ZCODE_DELEGATION_TOOLS] } : {}
     let sessionId = request.binding?.nativeSessionId
     if (sessionId !== undefined) {
       await client.request('session/resume', {
@@ -1177,7 +1205,16 @@ class ZcodeCore {
         updatedAt: new Date().toISOString(),
       })
     }
-    await client.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
+    const close = async () => {
+      // session/send promotes deferred sessions. Only this turn's fresh Orbit id may be removed.
+      if (orbit) await client.request('session/close', { sessionId })
+    }
+    try {
+      await client.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
+    } catch (error) {
+      await close()
+      throw error
+    }
 
     let settleCompletion: (payload: Record<string, unknown>) => void = () => {}
     let failCompletion: (error: Error) => void = () => {}
@@ -1317,6 +1354,7 @@ class ZcodeCore {
       live.abandon()
       request.signal.removeEventListener('abort', onAbort)
       this.active.delete(sessionId!)
+      await close()
     }
   }
 

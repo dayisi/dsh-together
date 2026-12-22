@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import type { RemoteMcpInjection } from '../contracts.ts'
+import type { OrbitTools, RemoteMcpInjection } from '../contracts.ts'
 import { AcpConnection, acpObject } from './acp-connection.ts'
 
 // Keep request frames below the stdio RPC reader's frame limit.
@@ -34,12 +34,49 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
  */
 export async function openAcpMcpHttp(ctx: Context, name: string, launch: RemoteMcpInjection, cwd: string, signal: AbortSignal, graceMs: number) {
   signal.throwIfAborted()
-  const secret = Buffer.from(`Bearer ${randomBytes(32).toString('base64url')}`)
   const child = ctx.subprocess.spawn({ argv: [launch.command, ...launch.args], cwd, env: launch.env,
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 4096 } }, graceMs })
+  return openLocalMcp(name, signal, abort => {
+    if (child.stdin === undefined || child.stdout === undefined) throw new Error('DSH MCP bridge did not expose stdio')
+    const connection = new AcpConnection(child.stdin, child.stdout, async (_method, _params, isRequest) => {
+      if (!isRequest) return undefined
+      throw new Error('MCP client operation unavailable')
+    })
+    void child.done.then(abort, abort)
+    return connection
+  }, async () => { child.terminate(); await child.waitForExit() })
+}
+
+/** Serve only the current session's Orbit capabilities over authenticated loopback. */
+export function openOrbitMcp(orbit: OrbitTools, signal: AbortSignal) {
+  const directory = new Map(orbit.tools.map(tool => [tool.name, { name: tool.name, description: tool.description, inputSchema: tool.parameters }]))
+  return openLocalMcp('orbit', signal, () => ({
+    async request(method, params, active) {
+      active.throwIfAborted()
+      const input = acpObject(params)
+      switch (method) {
+        case 'initialize': return { protocolVersion: input?.protocolVersion ?? '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'orbit', version: '1' } }
+        case 'ping': return {}
+        case 'tools/list': return { tools: [...directory.values()] }
+        case 'tools/call': {
+          const name = input?.name
+          const args = acpObject(input?.arguments ?? {})
+          if (typeof name !== 'string' || !directory.has(name) || !args) throw new Error('Unknown Orbit tool or invalid arguments')
+          const { result, isError } = await orbit.execute(name, args)
+          return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: !!isError }
+        }
+        default: throw new Error('Unsupported Orbit operation')
+      }
+    },
+  }))
+}
+
+type LocalConnection = Pick<AcpConnection, 'request'> & Partial<Pick<AcpConnection, 'notify' | 'close'>>
+async function openLocalMcp(name: string, signal: AbortSignal, connect: (abort: () => void) => LocalConnection, dispose?: () => Promise<void>) {
+  const secret = Buffer.from(`Bearer ${randomBytes(32).toString('base64url')}`)
   const lifetime = new AbortController()
   const active = AbortSignal.any([signal, lifetime.signal])
-  let connection: AcpConnection | undefined
+  let connection: LocalConnection | undefined
   let authority: string | undefined
   const server = createServer((req, res) => {
     const credential = Buffer.from(req.headers.authorization ?? '')
@@ -66,7 +103,7 @@ export async function openAcpMcpHttp(ctx: Context, name: string, launch: RemoteM
     transport.onmessage = message => {
       if (!('method' in message)) return
       if (!('id' in message)) {
-        if (message.method === 'notifications/initialized' && !requestSignal.aborted) connection?.notify(message.method, message.params)
+        if (message.method === 'notifications/initialized' && !requestSignal.aborted) connection?.notify?.(message.method, message.params)
         return
       }
       void (async () => {
@@ -97,19 +134,12 @@ export async function openAcpMcpHttp(ctx: Context, name: string, launch: RemoteM
     signal.removeEventListener('abort', abort)
     const stopped = new Promise<void>(resolve => server.close(() => resolve()))
     server.closeAllConnections()
-    connection?.close()
-    child.terminate()
-    await stopped
-    await child.waitForExit()
+    connection?.close?.()
+    await Promise.all([stopped, dispose?.()])
   })()
   const abort = () => { void close().catch(() => {}) }
   try {
-    if (child.stdin === undefined || child.stdout === undefined) throw new Error('DSH MCP bridge did not expose stdio')
-    connection = new AcpConnection(child.stdin, child.stdout, async (_method, _params, isRequest) => {
-      if (!isRequest) return undefined
-      throw new Error('MCP client operation unavailable')
-    })
-    void child.done.then(abort, abort)
+    connection = connect(abort)
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
       server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve() })

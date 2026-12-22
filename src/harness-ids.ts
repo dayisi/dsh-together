@@ -29,3 +29,8 @@ export type RuntimePathHarnessId = 'codex' | 'zcode' | AcpHarnessId
 export function isRuntimePathHarness(id: unknown): id is RuntimePathHarnessId {
   return id === 'codex' || id === 'zcode' || isAcpHarness(id)
 }
+
+/** Only adapters with session-local tool isolation can run the Router. */
+export function isRouterHarness(id: unknown): id is 'dsh' | 'codex' | 'claude' | 'zcode' {
+  return id === 'dsh' || id === 'codex' || id === 'claude' || id === 'zcode'
+}

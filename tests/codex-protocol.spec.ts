@@ -584,6 +584,42 @@ describe('CodexAppServerProtocol recovery', () => {
     }
   })
 
+  it('looks up the leading skill in the receiving app server and sends the original handoff plus a native skill input', async () => {
+    const requests: { method: string; params: Record<string, unknown> }[] = []
+    const path = join(tmpdir(), 'skills', 'review', 'SKILL.md')
+    const connection = connect((method, params) => {
+      requests.push({ method, params })
+      if (method === 'initialize') return { userAgent: 'fake-codex' }
+      if (method === 'thread/resume') return { thread: { id: 'thread-1' } }
+      if (method === 'skills/list') return { data: [{ cwd: '/workspace', skills: [{ name: 'review', path, enabled: true }] }] }
+      if (method === 'turn/start') return { turn: { id: 'turn-skill' } }
+      if (method === 'turn/steer') return {}
+      throw new Error(`unexpected request ${method}`)
+    })
+    try {
+      await connection.protocol.initialize()
+      const active = Promise.withResolvers<void>()
+      const prompt = 'Handoff context\n$review src'
+      const running = connection.protocol.run(prompt, [], () => { active.resolve() }, '$review src')
+      await active.promise
+      await connection.protocol.steer({ text: '$review docs', images: [] })
+      connection.server.notify('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-skill', status: 'completed' } })
+      await connection.server.flush()
+      await running
+      expect(requests.slice(-4)).toMatchObject([
+        { method: 'skills/list', params: { cwds: ['/workspace'] } },
+        { method: 'turn/start', params: { input: [{ type: 'text', text: prompt }, { type: 'skill', name: 'review', path }] } },
+        { method: 'skills/list', params: { cwds: ['/workspace'] } },
+        { method: 'turn/steer', params: { expectedTurnId: 'turn-skill', input: [{ type: 'text', text: '$review docs' }, { type: 'skill', name: 'review', path }] } },
+      ])
+    } finally {
+      connection.protocol.close()
+      connection.server.close()
+      connection.clientInput.destroy()
+      connection.clientOutput.destroy()
+    }
+  })
+
   it('normalizes Codex plans and retains the structured terminal failure', async () => {
     const connection = connect(method => {
       if (method === 'initialize') return { userAgent: 'fake-codex' }
@@ -1182,4 +1218,38 @@ describe('Codex rollout tool cards', () => {
     expect(codexRolloutTool('update_plan', JSON.stringify({ plan: [] }))).toEqual({ name: 'codex.update_plan', arguments: { plan: [] } })
     expect(codexRolloutTool('shell', '{not json')).toEqual({ name: 'codex.shell', arguments: { input: '{not json' } })
   })
+})
+
+it.each(['0.178.0', '0.179.0'])('requires isolated Codex dynamic tools before sending Router input (%s)', async clientVersion => {
+  const input = new PassThrough(), output = new PassThrough()
+  const server = new JsonRpcLineTransport(output, input)
+  const start = vi.fn()
+  server.onRequest(async (method, params) => {
+    if (method === 'thread/start') start(params)
+    return method === 'initialize' ? { userAgent: 'fixture' } : { thread: { id: 'orbit', ephemeral: true } }
+  })
+  server.start()
+  const execute = vi.fn(async () => ({ result: { ok: true } }))
+  const protocol = new CodexAppServerProtocol(input, output, {
+    clientVersion, cwd: '/workspace', model: 'gpt-5.6-luna', mode: 'default', developerInstructions: 'Router',
+    permission: { sandbox: 'read-only', approval: 'never', autoApprove: false, network: false },
+    orbit: { execute, tools: [{ name: 'find', description: 'find', parameters: { type: 'object' } }] },
+    interaction: { approve: async () => false, ask: async () => ({ selected: [] }) }, signal: new AbortController().signal,
+    emit: () => {}, stallMs: 60000, streamAttempts: 1,
+  })
+  try {
+    if (clientVersion === '0.178.0') {
+      await expect(protocol.initialize()).rejects.toThrow('isolated Codex')
+      expect(start).not.toHaveBeenCalled()
+      return
+    }
+    await protocol.initialize()
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, isolatedDynamicTools: true,
+      environments: [], developerInstructions: 'Router', dynamicTools: [{ name: 'find', description: 'find', type: 'function', inputSchema: { type: 'object' }, deferLoading: false }] }))
+    for (const [tool, success] of [['find', true], ['shell', false]] as const) {
+      const reply = await server.request('item/tool/call', { threadId: 'orbit', turnId: 'turn', callId: tool, tool, arguments: { query: 'test' } })
+      expect(reply.success).toBe(success)
+    }
+    expect(execute).toHaveBeenCalledOnce()
+  } finally { protocol.close(); server.close(); input.destroy(); output.destroy() }
 })

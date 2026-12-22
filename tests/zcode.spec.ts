@@ -421,6 +421,7 @@ function scriptedAppServer(script: {
         }
         return
       }
+      if (method === 'session/close') { reply(frame.id as number, { closed: true }); return }
       if (method === 'session/subscribe') {
         // 回显真实 id：resume 与 setMode 之后 subscribe 的请求 id 不再固定。
         reply(frame.id as number, { eventSeq: 0, events: [] })
@@ -1939,4 +1940,26 @@ describe('writeZcodeWorkspaceMcp', () => {
       await rm(cwd, { recursive: true, force: true })
     }
   })
+})
+
+it.each([true, false])('limits a fresh ZCode Router session to its own MCP tools and closes it after send (tools: %s)', async withTool => {
+  const server = scriptedAppServer({})
+  const provider = providerWith(server.handle)
+  const endpoint = { name: 'orbit', url: 'http://127.0.0.1:9999/mcp', headers: [{ name: 'Authorization', value: 'Bearer test' }] }
+  try {
+    const request = turnRequest({ agent: undefined, unifiedPrompt: 'Orbit only', allowSubagents: false,
+      permission: permission({ sandbox: 'read-only', approval: 'never', autoApprove: false, network: false }),
+      orbit: { tools: withTool ? [{ name: 'find', description: 'find', parameters: { type: 'object' } }] : [], execute: vi.fn(), ...(withTool && { endpoint }) } })
+    await expect(provider.runTurn(request)).resolves.toMatchObject({ status: 'completed' })
+    const params = (name: string) => server.written().find(f => f.method === name)?.params
+    expect(params('session/create')).toMatchObject({ titleGenerationEnabled: false, persistence: 'deferred',
+      toolAllowlist: [withTool ? 'mcp__orbit__find' : 'mcp__orbit__no_tools'] })
+    if (withTool) expect(params('session/create')).toMatchObject({ mcpServers: [{ ...endpoint, type: 'http', isolation: 'session' }] })
+    else expect(params('session/create')).not.toHaveProperty('mcpServers')
+    expect(params('session/send')).toMatchObject({ content: expect.stringContaining('Orbit only') })
+    expect(params('session/close')).toEqual({ sessionId: 'sess_turn_1' })
+    expect(params('session/resume')).toBeUndefined()
+    await expect(provider.runTurn({ ...request, binding: { nativeSessionId: 'other', updatedAt: '2026-12-20' } })).rejects.toThrow('isolated')
+    expect(server.written().filter(f => f.method === 'session/close')).toHaveLength(1)
+  } finally { await provider.dispose() }
 })

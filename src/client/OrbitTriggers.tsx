@@ -19,6 +19,7 @@ interface Props {
   projectNames: Map<string, string>
   request: (command: PulseCommand) => Promise<boolean>
   discuss: (task: PulseTask) => void
+  draftEvaluation: (entry: PulseEntry) => void
 }
 const kinds = ['timer', 'mail', 'program'] as const
 const providers = { gmail: 'Gmail', outlook: 'Outlook', imap: 'IMAP' }
@@ -28,6 +29,7 @@ const read = (form: FormData, name: string) => String(form.get(name) ?? '').trim
 function Mark({ kind }: { kind: string }) {
   return <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
     {kind === 'user' ? <path d="M17.5 9.5a7 7 0 0 1-7.5 7 9 9 0 0 1-3.4-.65L2 17.5l1.4-4.25A7.5 7.5 0 1 1 17.5 9.5ZM7 8h6m-6 3h3" />
+      : kind === 'system' ? <><circle cx="10" cy="10" r="3"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4 4l1.6 1.6m8.8 8.8L16 16M4 16l1.6-1.6m8.8-8.8L16 4"/></>
       : kind === 'mail' ? <><rect x="2" y="4" width="16" height="12" rx="2.5"/><path d="m3 6 7 5 7-5"/></>
       : kind === 'program' ? <path d="m6 6-4 4 4 4m8-8 4 4-4 4M12 3 8 17"/>
       : <><circle cx="10" cy="10" r="7.6"/><path d="M10 6v4l3 2"/></>}
@@ -157,8 +159,8 @@ function details(r: PulseRule, t: Translate) {
   return spec.script
 }
 
-/** @param props Authenticated local view and navigation callbacks. @returns The permanent chat source, user rules and recent events. */
-export function OrbitTriggers({ t, data, projectNames, request, discuss }: Props) {
+/** @param props Authenticated local view and navigation callbacks. @returns Built-in sources, user rules and recent events. */
+export function OrbitTriggers({ t, data, projectNames, request, discuss, draftEvaluation }: Props) {
   const [creating, create] = useState(false)
   const [selected, select] = useState('')
   const [deleting, remove] = useState('')
@@ -175,7 +177,7 @@ export function OrbitTriggers({ t, data, projectNames, request, discuss }: Props
     const text = e.mail ? [e.mail.from, e.mail.subject].filter(Boolean).join(' · ') : e.text
     return <li key={e.id} className={styles.event} data-event={e.id}>
       <div className={styles.meta}>
-        <span>{e.source === 'user' ? t('orbit.user') : e.triggerName ?? e.source}</span>
+        <span>{e.source === 'user' ? t('orbit.user') : e.source === 'system' ? t('orbit.system') : e.triggerName ?? e.source}</span>
         <time dateTime={new Date(e.at).toISOString()}>{stamp(e.at)}</time>
         <span className={styles.status} data-state={status}>{t(`orbit.event.${status}`)}</span>
       </div>
@@ -183,23 +185,25 @@ export function OrbitTriggers({ t, data, projectNames, request, discuss }: Props
       {goals.map(task => <button key={task.id} type="button" className={styles.goal} onClick={() => discuss(task)}>
         <span>{task.title ?? task.scope ?? t('pulse.task.tasks')}</span> · {taskLabel(task, t)}<IconChevronRightOutlineRegular size={12}/>
       </button>)}
-      {e.state === 'failed' && !e.evaluation && <div className={styles.actions}>
-        <button type="button" className={css.ghostBtn} disabled={e.automatic && (!rule || !rule.enabled)} onClick={() => void request({ op: 'retry', id: e.id })}>{t('pulse.retry')}</button>
+      {e.evaluation && e.failure && e.state === 'failed' && <p>{e.failure}</p>}
+      {e.state === 'failed' && <div className={styles.actions}>
+        {e.evaluation ? <button type="button" className={css.ghostBtn} onClick={() => draftEvaluation(e)}>{t('pulse.route.editEvaluation')}</button>
+          : <button type="button" className={css.ghostBtn} disabled={e.automatic && (!rule || !rule.enabled)} onClick={() => void request({ op: 'retry', id: e.id })}>{t('pulse.retry')}</button>}
         <button type="button" className={css.ghostBtn} onClick={() => void request({ op: 'dismiss', id: e.id })}>{t('pulse.dismiss')}</button>
       </div>}
     </li>
   }
-  const row = (r?: PulseRule) => {
-    const id = r?.id ?? 'user', current = selected === id
+  const row = (r?: PulseRule, builtin: 'user' | 'system' = 'user') => {
+    const id = r?.id ?? builtin, current = selected === id
     const spec = r?.spec
     const bind = spec?.kind === 'mail' && (!r?.bound || r.health === 'auth' || r.health === 'cursor')
-    const last = r?.fired ?? (!r ? entries.find(e => e.source === 'user')?.at : undefined)
+    const last = r?.fired ?? (!r ? entries.find(e => e.source === builtin)?.at : undefined)
     const summary = r ? [details(r, t), r.project && (projectNames.get(r.project) ?? t('pulse.missing')),
-      r.enabled && r.due && `${t('orbit.next')} ${stamp(r.due)}`].filter(Boolean).join(' · ') : t('orbit.alwaysHint')
+      r.enabled && r.due && `${t('orbit.next')} ${stamp(r.due)}`].filter(Boolean).join(' · ') : t(builtin === 'system' ? 'orbit.systemHint' : 'orbit.alwaysHint')
     return <li key={id} data-trigger={id} data-selected={current}>
       <button className={styles.source} type="button" onClick={() => choose(current ? '' : id)} aria-expanded={current}>
-        <span className={styles.mark}><Mark kind={r?.source ?? 'user'}/></span>
-        <span className={styles.copy}><strong>{r ? r.name ?? r.instruction : t('orbit.user')}</strong><span>{summary}</span></span>
+        <span className={styles.mark}><Mark kind={r?.source ?? builtin}/></span>
+        <span className={styles.copy}><strong>{r ? r.name ?? r.instruction : t(builtin === 'system' ? 'orbit.system' : 'orbit.user')}</strong><span>{summary}</span></span>
         <span className={styles.state}><span data-warn={!!r?.health && r.health !== 'authorizing' && r.health !== 'unbound'} data-on={!r || r.enabled && !r.health}>{r ? health(r, t) : t('orbit.always')}</span>
           {last && <time>{stamp(last)}</time>}</span>
         <IconChevronRightOutlineRegular size={14}/>
@@ -223,7 +227,7 @@ export function OrbitTriggers({ t, data, projectNames, request, discuss }: Props
       {!creating && <button className={css.primaryChipBtn} type="button" onClick={() => create(true)}>{t('orbit.new')}</button>}
     </div>
     {creating ? <TriggerForm t={t} data={data} request={request} close={id => { create(false); if (id) choose(id) }}/>
-      : <ul className={ui.slab}>{row()}{[...data.rules].reverse().map(row)}</ul>}
+      : <ul className={ui.slab}>{row()}{row(undefined, 'system')}{[...data.rules].reverse().map(r => row(r))}</ul>}
     {!creating && <>
       <div className={ui.titleRow}><h2 className={styles.heading}>{t('orbit.history')} <span>{recent.length}</span></h2>
         {selected && <button className={css.ghostBtn} type="button" onClick={() => choose('')}>{t('orbit.all')}</button>}

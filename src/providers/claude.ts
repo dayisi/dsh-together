@@ -35,9 +35,11 @@ import { ManagedClaudeProcess, CollectedStderrTail, claudeSpawnSpec } from './cl
 import { CLAUDE_ASK_TOOL, claudeAskDecision } from './claude-ask.ts'
 import { assertClaudeResult } from './claude-protocol.ts'
 import { claudeDisallowedToolsFor, claudePermissionModeFor } from '../permissions.ts'
+import { evaluateWorkspacePermission } from '../workspace-permission.ts'
 import { ExternalSubagentProjector } from '../sidechain.ts'
 import { ClaudeSubagents } from './claude-subagents.ts'
-import { ClaudeQuerySession } from './claude-session.ts'
+import { nativeCommands, type NativeCommand } from '../session-commands.ts'
+import { CLAUDE_TERMINAL_COMMANDS, ClaudeQuerySession } from './claude-session.ts'
 import { ClaudeTaskJobs, type ClaudeTaskJobRegistry } from './claude-task-jobs.ts'
 
 /**
@@ -61,21 +63,31 @@ function loadClaudeAgentSdk(): Promise<typeof import('@anthropic-ai/claude-agent
  * @returns Once the SDK receives its control response and the process has exited. Sends no prompt.
  */
 export async function verifyClaudeHandshake(ctx: Context, executable: string, cwd: string, graceMs: number, signal: AbortSignal): Promise<void> {
+  const result = await inspectClaude(ctx, {
+    cwd, pathToClaudeCodeExecutable: executable, settingSources: [],
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: cwd, USERPROFILE: cwd,
+      CLAUDE_CONFIG_DIR: cwd, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+  }, graceMs, signal, handle => handle.initializationResult())
+  if (!Array.isArray(result.models)) throw new Error('Invalid Claude Code initialization response')
+}
+
+/** Open the SDK control channel with no user input, tools, MCP or persistent conversation. */
+async function inspectClaude<T>(ctx: Context, options: Options, graceMs: number, signal: AbortSignal,
+  inspect: (handle: Query) => Promise<T>): Promise<T> {
   const { query } = await loadClaudeAgentSdk()
   signal.throwIfAborted()
   const controller = new AbortController()
   const abort = () => controller.abort(signal.reason)
   signal.addEventListener('abort', abort, { once: true })
   const children: SubprocessHandle[] = []
+  const prompt = new ClaudeTurnInput()
   let handle: Query | undefined
   try {
     handle = query({
-      prompt: (async function* () { await new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true })) })(),
+      prompt,
       options: {
-        cwd, pathToClaudeCodeExecutable: executable, abortController: controller,
-        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: cwd, USERPROFILE: cwd,
-          CLAUDE_CONFIG_DIR: cwd, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
-        persistSession: false, settingSources: [], strictMcpConfig: true, tools: [],
+        ...options, abortController: controller, persistSession: false, strictMcpConfig: true, tools: [],
+        permissionMode: 'dontAsk',
         spawnClaudeCodeProcess: spawn => {
           const child = ctx.subprocess.spawn(claudeSpawnSpec(spawn, graceMs))
           children.push(child)
@@ -83,11 +95,12 @@ export async function verifyClaudeHandshake(ctx: Context, executable: string, cw
         },
       },
     })
-    const result = await handle.initializationResult()
-    if (!Array.isArray(result.models)) throw new Error('Invalid Claude Code initialization response')
+    const result = await inspect(handle)
     signal.throwIfAborted()
+    return result
   } finally {
     signal.removeEventListener('abort', abort)
+    prompt.close()
     controller.abort()
     await dispose(handle, children)
   }
@@ -224,10 +237,10 @@ export class ClaudeTurnInput implements AsyncIterable<SDKUserMessage> {
   private closed = false
 
   /**
-   * @param first - The turn's own message, yielded before any steering.
+   * @param first - Optional initial user input. Native commands wait for the SDK directory before enqueueing.
    * @param onFirstYield - Called when the SDK reads the first message.
    */
-  constructor(private readonly first: SDKUserMessage, private readonly onFirstYield?: () => void) {}
+  constructor(private readonly first?: SDKUserMessage, private readonly onFirstYield?: () => void) {}
 
   /**
    * Queue one mid-turn user message for the running query.
@@ -250,8 +263,10 @@ export class ClaudeTurnInput implements AsyncIterable<SDKUserMessage> {
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage> {
-    this.onFirstYield?.()
-    yield this.first
+    if (this.first) {
+      this.onFirstYield?.()
+      yield this.first
+    }
     for (;;) {
       const next = this.queued.shift()
       if (next !== undefined) {
@@ -369,8 +384,10 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
     readonly launch: ClaudeLaunch
     sharedToolsSignature: string | undefined
     readonly runner: ClaudeQuerySession
-    readonly subagentProjection: ExternalSubagentProjector
+    readonly subagentProjection: ExternalSubagentProjector | undefined
   }>()
+  private readonly catalogLifetime = new AbortController()
+  private readonly commandProbes = new Set<Promise<readonly NativeCommand[]>>()
   private disposed = false
 
   constructor(
@@ -392,7 +409,7 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
    * @returns Whether Claude currently owns the running child.
    */
   isProjectedSubagentRunning(sessionId: string): boolean {
-    return [...this.sessions.values()].some(owned => owned.subagentProjection.isRunning(sessionId))
+    return [...this.sessions.values()].some(owned => owned.subagentProjection?.isRunning(sessionId))
   }
 
   canRotate(sessionId: HarnessTurnRequest['dshSessionId']): boolean {
@@ -412,7 +429,8 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
 
   async dispose(): Promise<void> {
     this.disposed = true
-    await this.stopSessions()
+    this.catalogLifetime.abort()
+    await Promise.all([this.stopSessions(), Promise.allSettled(this.commandProbes)])
   }
 
   async prepareAccountSwitch(): Promise<void> {
@@ -492,6 +510,20 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
     this.quota.persist(slot)
   }
 
+  /** @returns Workspace commands without starting a turn or contacting the quota endpoint. */
+  async listCommands(cwd: string, signal: AbortSignal): Promise<readonly NativeCommand[]> {
+    const lifetime = AbortSignal.any([signal, this.catalogLifetime.signal, AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS)])
+    lifetime.throwIfAborted()
+    const launch = await this.resolveLaunch()
+    lifetime.throwIfAborted()
+    const probe = inspectClaude(this.ctx, {
+      cwd, env: this.childEnv(launch), ...claudeLaunchOptions(launch), ...this.modelSettings(),
+    }, this.config.disposeGraceMs, lifetime, async handle => nativeCommands(await handle.supportedCommands(), CLAUDE_TERMINAL_COMMANDS))
+    this.commandProbes.add(probe)
+    try { return await probe }
+    finally { this.commandProbes.delete(probe) }
+  }
+
   /** Read the signed-in account's Claude Code model catalog from the Agent SDK. */
   async listModels(): Promise<readonly HarnessModelInfo[]> {
     const controller = new AbortController()
@@ -535,6 +567,9 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
   }
 
   async runTurn(request: HarnessTurnRequest): Promise<HarnessTurnResult> {
+    if (request.orbit && (request.binding || request.continuation || this.sessions.has(String(request.dshSessionId)))) {
+      throw new Error('Orbit requires a fresh Claude session')
+    }
     const truncation = claudeTruncation(request)
     if (truncation === undefined) return await this.requiredTurn(request)
     const attempt = await this.runQuery(request, truncation)
@@ -642,7 +677,7 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
     launch: ClaudeLaunch,
     version: string | undefined,
     truncation?: { readonly resumeSessionAt: string; readonly resumeDropsTurn: string },
-  ): { readonly runner: ClaudeQuerySession; readonly subagentProjection: ExternalSubagentProjector } {
+  ): { readonly runner: ClaudeQuerySession; readonly subagentProjection: ExternalSubagentProjector | undefined } {
     let session: ClaudeQuerySession
     let cliError: string | undefined
     // The CLI prints the upstream failure to stderr before it schedules the
@@ -666,14 +701,17 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
     const instructions = [request.unifiedPrompt, request.customSystemPrompt]
       .filter((part): part is string => part !== undefined && part.trim() !== '')
       .join('\n\n')
+    const endpoint = request.orbit?.endpoint
+    const orbitNames = request.orbit?.tools.map(tool => `mcp__orbit__${tool.name}`)
+    if (orbitNames?.length && !endpoint) throw new Error('Missing Orbit MCP endpoint')
     const options: Options = {
       cwd: request.cwd,
-      persistSession: true,
+      persistSession: !request.orbit,
       includePartialMessages: true,
       includeHookEvents: true,
       forwardSubagentText: true,
       permissionMode,
-      tools: { type: 'preset', preset: 'claude_code' },
+      tools: request.orbit ? [] : { type: 'preset', preset: 'claude_code' },
       ...(disallowedTools.length === 0 ? {} : { disallowedTools: [...disallowedTools] }),
       env: this.childEnv(launch),
       ...claudeLaunchOptions(launch, version),
@@ -689,7 +727,20 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
       // most (full access without prompts). The mode's own semantics are kept
       // below — every other tool is allowed without an approval request.
       ...(permissionMode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
+      ...(request.permission.sandbox === 'workspace-write' && !request.orbit && process.platform !== 'win32'
+        ? {
+          sandbox: {
+            enabled: true,
+            autoAllowBashIfSandboxed: true,
+            allowUnsandboxedCommands: false,
+            failIfUnavailable: false,
+          },
+        }
+        : {}),
       canUseTool: async (toolName, input, details) => {
+        if (orbitNames) return orbitNames.includes(toolName) && !request.signal.aborted
+          ? { behavior: 'allow', updatedInput: input, toolUseID: details.toolUseID }
+          : { behavior: 'deny', message: 'Tool is not part of this Orbit session.' }
         if (request.allowSubagents === false && (toolName === 'Agent' || toolName === 'Task')) {
           return { behavior: 'deny', message: 'Further delegation is disabled for this configured member.' }
         }
@@ -716,6 +767,18 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
         // says is unnecessary would contradict it.
         if (permissionMode === 'bypassPermissions') {
           return { behavior: 'allow', updatedInput: input, toolUseID: details.toolUseID }
+        }
+        const verdict = evaluateWorkspacePermission({
+          permission: turn.permission,
+          cwd: turn.cwd,
+          toolName,
+          arguments: input,
+        })
+        if (verdict.decision === 'allow') {
+          return { behavior: 'allow', updatedInput: input, toolUseID: details.toolUseID }
+        }
+        if (verdict.decision === 'deny') {
+          return { behavior: 'deny', message: verdict.reason, toolUseID: details.toolUseID }
         }
         const reason = details.title ?? details.decisionReason ?? details.description
         const allowed = await turn.interaction.approve({
@@ -764,6 +827,11 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
           systemPrompt: { type: 'preset', preset: 'claude_code', append },
         }
       })(),
+      ...(orbitNames && {
+        strictMcpConfig: true, settingSources: [], allowedTools: orbitNames, systemPrompt: instructions,
+        mcpServers: endpoint ? { orbit: { type: 'http' as const, url: endpoint.url,
+          headers: Object.fromEntries(endpoint.headers.map(h => [h.name, h.value])) } } : {},
+      }),
       spawnClaudeCodeProcess: (spawn: SpawnOptions) => {
         const spawned = this.ctx.subprocess.spawn(claudeSpawnSpec(spawn, this.config.disposeGraceMs))
         children.push(spawned)
@@ -772,7 +840,7 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
       },
     }
 
-    const input = new ClaudeTurnInput(claudeUserMessage(request.prompt, request.images, promptUuid),
+    const input = request.nativeCommand ? new ClaudeTurnInput() : new ClaudeTurnInput(claudeUserMessage(request.prompt, request.images, promptUuid),
       request.onMessage === undefined ? undefined : () => request.onMessage?.([request.prompt], request.images))
     // The roster outlives a single turn: a native task keeps running across
     // wakes, so its job record is settled only by the task itself or by this
@@ -783,12 +851,12 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
       taskId => { session.stopTask(taskId) },
       message => { this.ctx.logger.warn('%s', message) },
     )
-    const subagentProjection = new ExternalSubagentProjector(this.ctx, request.agent, { harness: 'claude',
+    const subagentProjection = !request.agent ? undefined : new ExternalSubagentProjector(this.ctx, request.agent, { harness: 'claude',
       ...(request.sharedToolResults === undefined ? {} : {
         sharedReceipts: request.sharedToolResults.receipts, sharedToolNames: request.sharedToolResults.names,
       }),
     })
-    const subagents = new ClaudeSubagents(
+    const subagents = !subagentProjection ? undefined : new ClaudeSubagents(
       subagentProjection,
       (sessionId, agentId, offset, limit) => sdk.getSubagentMessages(sessionId, agentId, { dir: request.cwd, offset, limit }),
       error => this.ctx.logger.warn('federated-harness: Claude subagent transcript read failed: %s', String(error)),
@@ -803,11 +871,11 @@ export function connectionJobs(ctx: Pick<Context, 'get'>): ClaudeTaskJobRegistry
       message: (text, images, uuid) => claudeUserMessage(text, images, uuid as ClaudePromptUuid),
       lastProductError: () => { refreshCliError(); return cliError },
       reportError: error => this.ctx.logger.warn('federated-harness: Claude session cleanup failed: %s', String(error)),
-      taskFrame: frame => { tasks.frame(frame); subagents.task(frame) },
-      observeEvent: (event, sessionId) => subagents.event(event, sessionId),
+      taskFrame: frame => { tasks.frame(frame); subagents?.task(frame) },
+      observeEvent: (event, sessionId) => subagents?.event(event, sessionId),
       closeObservers: async () => {
         tasks.stopAll('Claude Code connection closed')
-        await subagents.close()
+        await subagents?.close()
       },
     })
     return { runner: session, subagentProjection }

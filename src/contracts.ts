@@ -436,14 +436,20 @@ export interface RemoteMcpInjection {
   readonly env?: Readonly<Record<string, string>>
 }
 
-export interface HarnessTurnRequest {
+export interface OrbitTools {
+  readonly endpoint?: { url: string; headers: readonly { name: string; value: string }[] }
+  readonly tools: readonly import('@deepseek-ai/dsh-llm').ToolSchema[]
+  execute(name: string, args: Readonly<Record<string, unknown>>): Promise<{ result: object; isError?: boolean }>
+}
+
+/** Ordinary turns have a DSH owner. Isolated Orbit turns never impersonate a DSH Agent. */
+export type HarnessTurnRequest = ({ readonly agent: Agent; readonly orbit?: never } | { readonly orbit: OrbitTools; readonly agent?: never }) & {
   /** Exact slash command explicitly selected in the session's native directory. */
   readonly nativeCommand?: string
   /** Replace the command set for the native session owning this turn. */
   readonly onCommands?: (session: string, rows: readonly NativeCommand[]) => void
   /** Member delegation policy; omission preserves the ordinary Harness behavior. */
   readonly allowSubagents?: boolean
-  readonly agent: Agent
   readonly dshSessionId: SessionId
   /** Attach to already-running native work; the wake's prompt must not be sent again. */
   readonly continuation?: HarnessContinuationId
@@ -602,8 +608,15 @@ export interface HarnessRuntimeDetails {
   readonly version?: string
 }
 
+/** Native skill metadata visible to the composer; filesystem paths stay with the provider. */
+export interface HarnessSkill { readonly name: string; readonly description: string }
+
 /** Runtime adapter for one full Harness. */
 export interface HarnessProvider {
+  /** Read a preview for the selected workspace without submitting input or binding a thread. */
+  listCommands?(cwd: string, signal: AbortSignal): Promise<readonly NativeCommand[]>
+  /** Discover enabled skills for this workspace without creating a native thread. */
+  listSkills?(cwd: string): Promise<readonly HarnessSkill[]>
   /** Compact a bound native thread in place, without a model prompt. */
   compactThread?(thread: string, cwd: string, signal: AbortSignal): Promise<void>
   /** Reject rotation while an attached runner still owns background output. */

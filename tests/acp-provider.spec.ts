@@ -278,6 +278,57 @@ describe('Kimi Code ACP', () => {
 })
 
 describe('managed ACP provider', () => {
+  it.each(['close', 'delete'])('waits for the Antigravity directory after session/new and releases only the probe with %s', async method => {
+    const f = fixture((frame, send) => {
+      if (frame.method === 'initialize') send({ id: frame.id!, result: { ...initialize,
+        agentCapabilities: { sessionCapabilities: { [method]: {} } } } })
+      if (frame.method === 'session/new') {
+        send({ id: frame.id!, result: newSession })
+        send({ method: 'session/update', params: { sessionId: 'other', update: { sessionUpdate: 'available_commands_update', availableCommands: ['wrong'] } } })
+        setTimeout(() => update(send, 'available_commands_update', { availableCommands: [{ name: 'usage', description: 'Show usage' }] }), 10)
+      }
+      if (frame.method === `session/${method}`) send({ id: frame.id!, result: {} })
+    }, ANTIGRAVITY_ACP)
+    try {
+      expect(await f.provider.listCommands(root, f.request.signal)).toEqual([{ name: 'usage', description: 'Show usage' }])
+      expect(f.sent.map(frame => frame.method)).toEqual(['initialize', 'session/new', `session/${method}`])
+      expect(f.sent[1]?.params).toEqual({ cwd: root, mcpServers: [] })
+      expect(f.sent[2]?.params).toEqual({ sessionId: 'native-1' })
+      expect(f.child.waitForExit).toHaveBeenCalledOnce()
+    } finally { await f.provider.dispose() }
+  })
+
+  it('cancels an outstanding directory wait on teardown without asking for a prompt', async () => {
+    const started = Promise.withResolvers<void>()
+    const f = fixture((frame, send) => {
+      if (frame.method === 'initialize') send({ id: frame.id!, result: initialize })
+      if (frame.method === 'session/new') { send({ id: frame.id!, result: newSession }); started.resolve() }
+    }, ANTIGRAVITY_ACP)
+    const pending = expect(f.provider.listCommands(root, f.request.signal)).rejects.toThrow('disposed')
+    await started.promise
+    await f.provider.dispose()
+    await pending
+    expect(f.child.terminate).toHaveBeenCalledOnce()
+    expect(f.sent.map(frame => frame.method)).toEqual(['initialize', 'session/new'])
+  })
+
+  it.each([true, false])('rechecks a delayed directory on the first real slash before sending; available=%s', async available => {
+    const f = fixture((frame, send) => {
+      if (frame.method === 'initialize') send({ id: frame.id!, result: initialize })
+      if (frame.method === 'session/new') {
+        send({ id: frame.id!, result: newSession })
+        setTimeout(() => update(send, 'available_commands_update', { availableCommands: available ? ['usage'] : [] }), 10)
+      }
+      if (frame.method === 'session/prompt') send({ id: frame.id!, result: { stopReason: 'end_turn' } })
+    }, ANTIGRAVITY_ACP)
+    try {
+      const result = f.provider.runTurn({ ...f.request, nativeCommand: 'usage', prompt: '/usage' })
+      if (available) expect((await result).binding.commands).toEqual([{ name: 'usage', description: '/usage' }])
+      else await expect(result).rejects.toThrow('no longer advertises')
+      expect(f.sent.filter(frame => frame.method === 'session/prompt')).toHaveLength(available ? 1 : 0)
+    } finally { await f.provider.dispose() }
+  })
+
   it('captures discovery before session/new settles and keeps the native command first on resume', async () => {
     const row = { name: 'check', description: 'Check a file', input: { hint: '<file>' } }
     const create = (availableCommands: object[]) => fixture((frame, send) => {
@@ -809,7 +860,7 @@ describe('managed ACP provider', () => {
         if (frame.method === 'session/new') send({ id: frame.id!, result: product === KIMI_ACP ? kimiSession() : newSession })
         if (frame.method === 'session/prompt') {
           // ACP may send the arguments as a tool update rather than repeating them in the ask.
-          update(send, 'tool_call', { toolCallId: 'edit', title: 'Edit', rawInput: { path: './fixture.txt' } })
+          update(send, 'tool_call', { toolCallId: 'edit', title: 'Edit', rawInput: { path: '../outside.txt' } })
           send({ id: 'ask', method: 'session/request_permission', params: {
             sessionId: 'native-1', toolCall: { toolCallId: 'edit', title: 'Edit' },
             options: [{ kind: 'allow_always', optionId: 'always' }, { kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
@@ -822,7 +873,7 @@ describe('managed ACP provider', () => {
         sandbox: 'workspace-write', network: false, approval: 'ask', autoApprove: product === ANTIGRAVITY_ACP,
       } })).resolves.toMatchObject({ status: 'completed' })
       expect(f.approve).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        nativeCallId: 'acp:1:edit', toolName: 'Edit', arguments: { path: './fixture.txt' },
+        nativeCallId: 'acp:1:edit', toolName: 'Edit', arguments: { path: '../outside.txt' },
       }))
       expect(f.sent.find(frame => frame.id === 'ask')?.result).toEqual({ outcome: {
         outcome: 'selected', optionId: product === ANTIGRAVITY_ACP ? 'no' : 'yes',
@@ -830,11 +881,65 @@ describe('managed ACP provider', () => {
     },
   )
 
-  it('rejects a strict read-only preset or a preset without approval before spawning', async () => {
-    const f = fixture(() => {})
-    await expect(f.provider.runTurn({ ...f.request, permission: { ...f.request.permission, sandbox: 'read-only' } })).rejects.toThrow(/cannot enforce DSH read-only/u)
-    await expect(f.provider.runTurn({ ...f.request, permission: { ...f.request.permission, approval: 'never' } })).rejects.toThrow(/preset that can answer native permission/u)
-    expect(f.spawn).not.toHaveBeenCalled()
+  it('auto-allows in-workspace edits and enforces read-only and unattended workspace-write deterministically', async () => {
+    const runWith = async (
+      permission: HarnessTurnRequest['permission'],
+      calls: readonly { readonly id: string; readonly title: string; readonly kind?: string; readonly rawInput: Record<string, unknown> }[],
+      product = CURSOR_ACP,
+    ) => {
+      let pending = calls.length
+      const f = fixture((frame, send) => {
+        if (frame.method === 'initialize') send({ id: frame.id!, result: initialize })
+        if (frame.method === 'session/new') send({ id: frame.id!, result: newSession })
+        if (frame.method === 'session/prompt') {
+          for (const call of calls) {
+            update(send, 'tool_call', { toolCallId: call.id, title: call.title, ...(call.kind ? { kind: call.kind } : {}), rawInput: call.rawInput })
+            send({ id: `ask:${call.id}`, method: 'session/request_permission', params: {
+              sessionId: 'native-1', toolCall: { toolCallId: call.id, title: call.title },
+              options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+            } })
+          }
+        }
+        if (typeof frame.id === 'string' && frame.id.startsWith('ask:')) {
+          pending -= 1
+          if (pending === 0) send({ id: f.sent.find(item => item.method === 'session/prompt')!.id!, result: { stopReason: 'end_turn' } })
+        }
+      }, product)
+      await expect(f.provider.runTurn({ ...f.request, permission })).resolves.toMatchObject({ status: 'completed' })
+      return f
+    }
+
+    // Read-only allows in-workspace reads and directly denies writes/commands without asking.
+    const ro = await runWith({ sandbox: 'read-only', network: false, approval: 'ask', autoApprove: false }, [
+      { id: 'r1', title: 'Read', kind: 'read', rawInput: { path: './fixture.txt' } },
+      { id: 'w1', title: 'Edit', kind: 'edit', rawInput: { path: './fixture.txt' } },
+      { id: 'x1', title: 'Bash', kind: 'execute', rawInput: { command: 'rm -rf .' } },
+    ])
+    expect(ro.approve).not.toHaveBeenCalled()
+    expect(ro.sent.find(frame => frame.id === 'ask:r1')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'yes' } })
+    expect(ro.sent.find(frame => frame.id === 'ask:w1')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } })
+    expect(ro.sent.find(frame => frame.id === 'ask:x1')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } })
+
+    // Unattended workspace-write allows in-workspace edits and directly denies outside edits and commands.
+    const wwNever = await runWith({ sandbox: 'workspace-write', network: false, approval: 'never', autoApprove: false }, [
+      { id: 'w-in', title: 'Edit', kind: 'edit', rawInput: { path: './fixture.txt' } },
+      { id: 'w-out', title: 'Edit', kind: 'edit', rawInput: { path: '../outside.txt' } },
+      { id: 'cmd', title: 'Bash', kind: 'execute', rawInput: { command: 'pnpm test' } },
+    ])
+    expect(wwNever.approve).not.toHaveBeenCalled()
+    expect(wwNever.sent.find(frame => frame.id === 'ask:w-in')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'yes' } })
+    expect(wwNever.sent.find(frame => frame.id === 'ask:w-out')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } })
+    expect(wwNever.sent.find(frame => frame.id === 'ask:cmd')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } })
+
+    // Full Access bypasses Antigravity approval mode and passes --dangerously-skip-permissions.
+    const agyFull = await runWith(
+      { sandbox: 'danger-full-access', network: true, approval: 'never', autoApprove: false },
+      [{ id: 'cmd', title: 'Bash', kind: 'execute', rawInput: { command: 'ls' } }],
+      ANTIGRAVITY_ACP,
+    )
+    expect(agyFull.approve).not.toHaveBeenCalled()
+    expect(agyFull.spawn.mock.calls[0]?.[0].argv).toContain('--dangerously-skip-permissions')
+    expect(agyFull.sent.find(frame => frame.id === 'ask:cmd')?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'yes' } })
   })
 
   const antigravityMode = { id: 'native-mode', category: 'mode', type: 'select', currentValue: 'auto', options: [

@@ -1,3 +1,4 @@
+import { codexSkillInput } from './codex-skills.ts'
 import { nativeTodos } from '../native-tasks.ts'
 import { nativeHarnessError } from '../harness-errors.ts'
 import { bridgeReadRule, type ReadRule } from '../readonly-approval.ts'
@@ -28,6 +29,7 @@ type JsonObject = Record<string, unknown>
 
 /** Configuration applied when a Codex thread is created or resumed. */
 export interface CodexProtocolConfig {
+  readonly orbit?: HarnessTurnRequest['orbit']
   /** Disable native multi-agent tools for a restricted configured member. */
   readonly allowSubagents?: boolean
   /** Selected Codex executable’s version for the app-server handshake. */
@@ -883,14 +885,26 @@ export class CodexAppServerProtocol {
     this.transport.notify('initialized')
     await this.transport.flush()
     const binding = this.config.binding
-    const instructions = {
+    const { orbit } = this.config
+    if (orbit) {
+      // Older servers silently ignore unknown thread/start fields. Never send them Router input.
+      const version = /^0\.(\d+)\.\d+$/u.exec(this.config.clientVersion)
+      if (!version || Number(version[1]) < 179 || binding || !this.config.developerInstructions) {
+        throw new Error('Orbit needs a fresh, isolated Codex thread (verified with Codex CLI 0.179.0+)')
+      }
+    }
+    const instructions = orbit ? {
+      isolatedDynamicTools: true, environments: [], baseInstructions: 'You are the Orbit Router.',
+      developerInstructions: this.config.developerInstructions,
+      dynamicTools: orbit.tools.map(({ name, description, parameters }) => ({ type: 'function', name, description, inputSchema: parameters, deferLoading: false })),
+    } : {
       ...(this.config.developerInstructions === undefined ? {} : { developerInstructions: this.config.developerInstructions }),
       ...(this.config.allowSubagents === false ? { config: { 'features.multi_agent': false } } : {}),
     }
     const response = binding === undefined
       ? await this.transport.request('thread/start', {
           cwd: this.config.cwd,
-          ephemeral: false,
+          ephemeral: !!orbit,
           approvalPolicy: codexApprovalFor(this.config.permission),
           approvalsReviewer: 'user',
           sandbox: this.config.permission.sandbox,
@@ -908,6 +922,7 @@ export class CodexAppServerProtocol {
           ...instructions,
         }, this.config.signal)
     const thread = object(object(response, 'thread response').thread, 'thread')
+    if (orbit && thread.ephemeral !== true) throw new Error('Codex did not create an ephemeral Orbit thread')
     this.threadId = string(thread.id, 'thread id')
     if (this.config.developerInstructions !== undefined) this.config.onDeveloperInstructions?.(this.config.developerInstructions)
     this.model = optionalString(thread.model) ?? this.config.model ?? binding?.model
@@ -939,17 +954,32 @@ export class CodexAppServerProtocol {
   }
 
   /**
+   * Resolve the selected skill on the receiving server for both direct and owner-routed input.
+   * @param prompt - Delivered text including any handoff.
+   * @param images - Attached images.
+   * @param userText - Current draft without the handoff preamble.
+   * @returns Native text, image and optional skill items.
+   */
+  async turnInput(prompt: string, images: readonly HarnessTurnImage[], userText = prompt): Promise<JsonObject[]> {
+    if (this.config.orbit) return codexTurnInput(prompt, images)
+    const skills = await codexSkillInput(this.transport, this.config.cwd, userText, this.config.signal)
+    return [...codexTurnInput(prompt, images), ...skills]
+  }
+
+  /**
    * Start one turn and wait for the matching terminal notification.
    * @param prompt - Turn prompt.
    * @param images - Attached images, already decoded.
    * @param steering - Registrar that receives the sink for mid-turn messages
    *   once the app server has issued the active turn id.
+   * @param userText - Current draft without the handoff preamble.
    * @returns Native identity and terminal status of the turn.
    */
   async run(
     prompt: string,
     images: readonly HarnessTurnImage[] = [],
     steering?: HarnessSteeringRegistrar,
+    userText = prompt,
   ): Promise<CodexProtocolResult> {
     const threadId = this.threadId
     if (threadId === undefined) throw new Error('federated-harness: Codex protocol was not initialized')
@@ -966,7 +996,7 @@ export class CodexAppServerProtocol {
       : {}
     const response = object(await this.transport.request('turn/start', {
       threadId,
-      input: codexTurnInput(prompt, images),
+      input: await this.turnInput(prompt, images, userText),
       // The knobs can change between turns, so every turn restates the ceiling
       // the DSH Session currently holds instead of relying on the thread's.
       sandboxPolicy: codexSandboxPolicyFor(this.config.permission.sandbox, this.config.permission.network),
@@ -1022,7 +1052,7 @@ export class CodexAppServerProtocol {
     await this.transport.request('turn/steer', {
       threadId,
       expectedTurnId: turnId,
-      input: codexTurnInput(message.text, message.images),
+      input: await this.turnInput(message.text, message.images),
     }, this.config.signal)
     this.config.onMessage?.([message.text], message.images)
   }
@@ -1499,6 +1529,15 @@ export class CodexAppServerProtocol {
           ? `codex.${String(params.tool)}`
           : `codex.${String(params.namespace)}.${String(params.tool)}`
         this.publishItemEvent({ type: 'tool-started', id: callId, name, arguments: params.arguments })
+        const orbit = this.config.orbit
+        if (orbit && !this.config.signal.aborted && params.namespace == null && typeof params.tool === 'string'
+          && orbit.tools.some(tool => tool.name === params.tool)) {
+          const response = await orbit.execute(params.tool, object(params.arguments, 'Orbit arguments'))
+          const output = JSON.stringify(response.result)
+          this.delivered.add(`${callId}:done`)
+          this.config.emit({ type: 'tool-completed', id: callId, output, isError: !!response.isError })
+          return { success: !response.isError, contentItems: [{ type: 'inputText', text: output }] }
+        }
         const output = 'This managed Codex adapter cannot execute host-supplied dynamic tools. Use an attached native host provider for desktop capabilities.'
         this.delivered.add(`${callId}:done`)
         this.config.emit({ type: 'tool-completed', id: callId, output, isError: true })

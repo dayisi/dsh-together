@@ -1,6 +1,6 @@
 /** Orbit configuration is editable only through the current user turn, never through a file or credential API. */
 import { randomUUID } from 'node:crypto'
-import { isHarness } from '../harness-ids.ts'
+import { isRouterHarness } from '../harness-ids.ts'
 import { meaning } from './duties.ts'
 import type { RouterPrepareResult } from './engine.ts'
 import type { PulsePriorities } from './priorities.ts'
@@ -44,7 +44,7 @@ export class RouterControls {
           ({ id, name, project, enabled, spec, mode, instruction, due, bound, health }))
       const page = slice(rows, offset, 6)
       for (const r of page.items) this.triggerIds.add(r.id)
-      return { section, ...page }
+      return { section, builtIn: ['user', 'system'], ...page }
     }
     const config = s.config
     const active = activeStrategy(config).id
@@ -98,7 +98,7 @@ export class RouterControls {
         ? { worker: s.config.harness ?? 'dsh', provider: s.config.provider, model: s.config.model }
         : { worker: this.prepared.harness ?? 'dsh', provider: this.prepared.provider || undefined, model: this.prepared.model || undefined }
       const target = selected ?? candidates.find(c => routeKey(c) === routeKey(current))
-      if (selected && !isHarness(selected.worker)) throw new Error('Only Harness routes can run the Router')
+      if (selected && !isRouterHarness(selected.worker)) throw new Error('Only tool-isolated Harness routes can run the Router')
       if (selected?.worker === 'dsh' && (!selected.provider || !selected.model)) throw new Error('Choose a DSH provider and model')
       if (a.effort && (a.router === 'auto' || !target?.efforts?.some(level => level.id === a.effort))) throw new Error('Unsupported Router effort')
       configure(s, { op: 'configure', ...(a.router !== undefined && { harness: selected?.worker ?? '',

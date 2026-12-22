@@ -1,18 +1,15 @@
 /** A single router consumes a durable inbox. Only workers own long-lived task history. */
 import { randomUUID } from 'node:crypto'
-import { EvaluationError, evaluationError, evaluationFailure, evaluationReplies, type EvaluationProgress } from './evaluation-copy.ts'
-import {
-  createToolResultMessage,
-  type AssistantMessage,
-  type RequestMessage,
-  type ToolCallId,
-  type ToolSchema,
-} from '@deepseek-ai/dsh-llm'
+import { evaluationReplies } from './evaluation-copy.ts'
+import { RouteEvaluation } from './route-evaluation.ts'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { OrbitTools } from '../contracts.ts'
+import { isRouterHarness } from '../harness-ids.ts'
 import type { PulseExtensions, PulseSignal, PulseWorkerProgress } from './extensions.ts'
 import type { LocalModelOverride, LocalModelOverridePatch } from './model-overrides.ts'
-import { handoff, packContext, windowMessages } from './continuity.ts'
+import { handoff, packContext } from './continuity.ts'
 import { buildRouterToolSchemas, compactRouteHint, nativeRouterPolicy } from './native-tools.ts'
-import { controlGuide, controlTools, externalControlGuide } from './control-tools.ts'
+import { controlGuide, controlTools } from './control-tools.ts'
 import { mayConfigure, RouterControls } from './router-controls.ts'
 import {
   action as actionSchema,
@@ -43,10 +40,7 @@ import {
 } from './protocol.ts'
 import {
   applyActions,
-  extractPartialReply,
   looksLikeWorkerQuestion,
-  parseDecision,
-  policy,
   readIndex,
   stopThread,
 } from './router.ts'
@@ -61,7 +55,7 @@ import { PulseRecall, type PulseHistorySource } from './recall.ts'
 import type { PulseStore } from './store.ts'
 import { failThreadTasks, requestRecheck, returnTasks, settleQuestion, takeTasks, taskById, taskContext, transition } from './tasks.ts'
 import { addTrigger, approveGoal, type ConditionCache, dueTriggers, changeTrigger, eventInput, eventPolicy, settleEvent } from './triggers.ts'
-import { createGoal, resumedGoal } from './event-goals.ts'
+import { resumedGoal } from './event-goals.ts'
 import { Mailboxes, type MailCredentials } from './mailboxes.ts'
 import type { MailBinding } from './trigger-schema.ts'
 import { applyReview, parseReview, reviewInput, reviewPolicy, reviewTools } from './task-review.ts'
@@ -89,34 +83,19 @@ export interface RouterPrepareResult {
   priorityCatalog?: PriorityCatalog
 }
 
-export interface RouterInferOptions {
-  evaluation?: boolean
-  harness?: string
+/** One isolated native session. The selected Harness owns all model and tool rounds. */
+export interface RouterSessionRequest extends OrbitTools {
+  provider: string
+  harness: string
+  model: string
+  system: string
+  input: string
+  signal: AbortSignal
   effort?: string
   onStream?: (delta: { type: 'reasoning' | 'text'; text: string }) => void
 }
 
-export interface RouterTurnRequest {
-  evaluation?: boolean
-  provider: string
-  model: string
-  system: string
-  messages: readonly RequestMessage[]
-  tools: readonly ToolSchema[]
-  signal: AbortSignal
-  effort?: string
-  onStream?: (delta: { type: 'reasoning' | 'text'; text: string } | { type: 'tool-call'; id: string; name: string }) => void
-}
-
-export interface RouterTurnResponse {
-  message: AssistantMessage
-  text: string
-  toolCalls: readonly {
-    id: ToolCallId
-    name: string
-    arguments: Readonly<Record<string, unknown>>
-  }[]
-}
+type RunNativeSession = (mode: string, system: string, input: string, tools: readonly ToolSchema[], execute: OrbitTools['execute']) => Promise<string>
 
 export interface RouterPort {
   credentials?(): MailCredentials | undefined
@@ -134,11 +113,10 @@ export interface RouterPort {
   refreshModels?(): Promise<PulseModelGroup[]>
   onModelsChanged?(listener: () => void): () => void
   prepare(config?: PulseRouterConfig, activeByWorker?: Readonly<Record<string, number>>, preview?: boolean): Promise<RouterPrepareResult>
-  inferTurn?(request: RouterTurnRequest): Promise<RouterTurnResponse>
-  infer(provider: string, model: string, system: string, input: string, signal: AbortSignal, options?: RouterInferOptions): Promise<string>
+  runSession(request: RouterSessionRequest): Promise<string>
 }
 
-export interface PulseLimits { workers: number; steps: number; timeoutMs: number; batchMs: number }
+export interface PulseLimits { workers: number; timeoutMs: number; batchMs: number }
 type Running = { controller: AbortController; input?: () => void; done?: Promise<void> }
 const timeoutMessage = '调度超时：请检查任务状态后再重新调度。'
 function describe(e: unknown): string {
@@ -151,9 +129,6 @@ const MAX_LIVE_TEXT = 24_000
 const MAX_PERSIST_REASONING = 4000
 const MAX_TRIAGE_ROUNDS = 2
 const STREAM_THROTTLE_MS = 65
-const MAX_FALLBACK_RESULTS_CHARS = 18_000
-
-/** Pick a snappy default reasoning effort when the user has not explicitly pinned one. */
 function pickDefaultEffort(
   requested: string | undefined,
   efforts: readonly { readonly id: string }[] | undefined,
@@ -162,18 +137,10 @@ function pickDefaultEffort(
   const supported = (id: string | undefined): id is string =>
     Boolean(id) && (!efforts?.length || efforts.some(e => e.id === id))
   if (supported(requested)) return requested
-  if (efforts?.length) {
-    const heavy = modelDefault && /^(high|xhigh|max)$/iu.test(modelDefault)
-    if (!modelDefault || heavy) {
-      for (const fast of ['medium', 'balanced', 'low']) {
-        if (supported(fast)) return fast
-      }
-    }
-  }
   return supported(modelDefault) ? modelDefault : undefined
 }
 
-const watches = (ext: PulseExtensions) => ext.triggers.filter(t => !['user', 'router', 'worker_ask'].includes(t.id))
+const watches = (ext: PulseExtensions) => ext.triggers.filter(t => !['user', 'system', 'router', 'worker_ask'].includes(t.id))
 
 /** Top-level messages acquire workspace ownership when the Router dispatches them. */
 function recentChat(state: Ledger, project: string | undefined, limit: number, chars: number) {
@@ -220,8 +187,6 @@ export class PulseEngine {
   private wake?: ReturnType<typeof setTimeout>
   private notifyTimer: ReturnType<typeof setTimeout> | undefined
   private loop: Promise<void> | undefined
-  private evaluating: Promise<void> | undefined
-  private evaluationProgress: PulseView['evaluationProgress']
   private liveRouter: PulseLiveRouter | undefined
   private cachedModels: PulseModelGroup[] = []
   private cachedWorkers: PulseWorkerCatalogEntry[] = []
@@ -245,7 +210,7 @@ export class PulseEngine {
   constructor(private readonly store: PulseStore, private readonly ext: PulseExtensions,
     private readonly port: RouterPort, private readonly limits: PulseLimits) {
     this.mailboxes = new Mailboxes(store, () => port.credentials?.(), () => { this.emit(true); this.schedule() })
-    this.priorities = new PulsePriorities(store, port, limits.timeoutMs, () => this.emit(true))
+    this.priorities = new PulsePriorities(store)
     if (store.state.threads.some(t => ['queued', 'running', 'stopping'].includes(t.status)) || store.state.entries.some(e => e.state === 'pending')) {
       store.commit(s => {
         for (const t of s.threads) if (['queued', 'running', 'stopping'].includes(t.status)) {
@@ -256,9 +221,10 @@ export class PulseEngine {
         }
         for (const e of s.entries) if (e.state === 'pending') {
           const task = resumedGoal(s, e)
-          if (e.evaluation && task?.status === 'analyzing') {
+          if (e.evaluation) {
             e.state = 'failed'
-            transition(task, 'blocked', evaluationReplies[e.evaluation].interrupted)
+            e.failure = evaluationReplies[e.evaluation].interrupted
+            if (task) transition(task, 'blocked', e.failure)
           } else if (task && ['received', 'analyzing'].includes(task.status)) transition(task, 'received')
           else if (task || (e.source === 'worker_ask' && !e.taskIds?.length)) e.state = 'failed'
         }
@@ -281,6 +247,8 @@ export class PulseEngine {
   /** Recheck the enabled Worker list after provider, account or selection settings change. */
   modelsChanged() {
     this.catalogEpoch++
+    // A pending initialization can start fresh with the new catalog. Manual requests cannot silently change scope.
+    if (this.store.state.entries.some(e => e.systemEvent === 'initialize_routes' && this.processing.includes(e.id))) this.notification?.abort()
     this.priorities.page = undefined
     this.triggerModelRefresh(true)
   }
@@ -392,7 +360,7 @@ export class PulseEngine {
     }
 
     // Fallback when DSH has no models: preview the first available external harness.
-    const fallbackWorker = this.cachedWorkers.find(w => w.id !== 'dsh')
+    const fallbackWorker = this.cachedWorkers.find(w => w.id !== 'dsh' && isRouterHarness(w.id))
     if (fallbackWorker) {
       const picked = fallbackWorker.models[0]
       const modelId = picked?.id || ''
@@ -415,7 +383,7 @@ export class PulseEngine {
     this.unsubscribeModels()
     this.lifetime.abort()
     for (const task of this.active.values()) task.controller.abort()
-    await Promise.allSettled([this.loop, this.evaluating, this.mailboxes.dispose(), this.priorities.dispose(), ...[...this.active.values()].map(task => task.done)])
+    await Promise.allSettled([this.loop, this.mailboxes.dispose(), ...[...this.active.values()].map(task => task.done)])
     await this.recall.dispose()
     this.store.history.close()
     this.listeners.clear()
@@ -438,16 +406,22 @@ export class PulseEngine {
     return { used: this.active.size, limit, auto: this.limits.workers || auto }
   }
 
-  /** @param initialize Fill missing scores after a catalog change. @returns Private model evidence and every strategy order. */
+  private initializeRoutes(page: ReturnType<PulsePriorities['resolve']>, language: 'zh' | 'en' = 'zh') {
+    if (page?.initialization.state !== 'pending') return
+    this.ext.dispatch('system', { id: randomUUID(), systemEvent: 'initialize_routes', language, text: evaluationReplies[language].initialize })
+  }
+
+  /** @param initialize Queue missing recommendations after a catalog change. @returns Private model evidence and every strategy order. */
   async routing(initialize = false): Promise<RoutingPage> {
     const epoch = this.routingEpoch
     const prepared = await bounded(this.port.prepare(this.store.state.config, this.activeThreadsByWorker(), true), this.lifetime.signal)
     this.lifetime.signal.throwIfAborted()
     if (epoch !== this.routingEpoch) throw new Error('Routing settings changed')
     const { harness, provider, model, effort, candidates, priorityCatalog } = prepared
+    if (initialize) this.initializeRoutes(this.priorities.resolve(prepared))
     return { router: { harness: harness ?? 'dsh', provider, model, ...(effort && { effort }) },
       candidates: priorityCatalog?.candidates ?? candidates ?? [], ...(priorityCatalog && { catalogDate: priorityCatalog.catalogDate }),
-      ...this.priorities.resolve(prepared, initialize) }
+      ...this.priorities.resolve(prepared) }
   }
 
   private pruneOutput() {
@@ -487,9 +461,8 @@ export class PulseEngine {
     const { mailCursors: _privateMail, orders: _privateOrders, duties: _privateDuties, ...publicState } = this.store.state
     return {
       ...publicState,
-      processing: [...this.processing, ...(this.evaluating ? this.store.state.entries.filter(e => e.evaluation && e.state === 'pending' && resumedGoal(this.store.state, e)?.status === 'analyzing').map(e => e.id) : [])],
+      processing: [...this.processing],
       priorityVersion: this.priorities.version,
-      ...(this.evaluationProgress && { evaluationProgress: this.evaluationProgress }),
       projects: this.port.projects(),
       sources: watches(this.ext).map(t => t.id),
       threads: this.store.state.threads.map(({ messages, ...thread }) => thread).sort((a, b) => b.updated - a.updated),
@@ -543,8 +516,8 @@ export class PulseEngine {
   request(c: PulseCommand): PulseView {
     this.lifetime.signal.throwIfAborted()
     if (c.op === 'view') return this.view()
-    if (c.op === 'send' || c.op === 'evaluate') {
-      this.ext.dispatch('user', c)
+    if (c.op === 'send' || c.op === 'trigger_system') {
+      this.ext.dispatch(c.op === 'send' ? 'user' : 'system', c)
       return this.view()
     }
     this.store.commit(s => {
@@ -562,6 +535,7 @@ export class PulseEngine {
           const e = s.entries.find(row => row.id === (requested?.inputs?.[0] ?? c.id))
           const task = requested ?? (e && resumedGoal(s, e))
           if (!e || (e.state !== 'failed' && task?.status !== 'blocked')) throw new Error('Inbox changed')
+          if (e.evaluation && c.op === 'retry') throw new Error('Reopen the system event before resubmitting')
           if (task) {
             if (task.status !== 'blocked' || (task.dependencyBlocked && c.op === 'retry')) throw new Error('Resolve the prerequisite first')
             if (c.op === 'dismiss') {
@@ -634,17 +608,35 @@ export class PulseEngine {
 
   private receive(source: string, event: PulseSignal, ruleId?: string) {
     if (this.lifetime.signal.aborted || !event.id || typeof event.text !== 'string') return
-    if (source === 'user') {
+    if (source === 'system' || source === 'user') {
       if (taskById(this.store.state, event.id) || this.store.state.entries.some(e => e.id === event.id) || this.store.history.seen(event.id) || this.store.history.find(event.id)) return
+    }
+    if (source === 'system') {
+      const { systemEvent, language } = event
+      if (!systemEvent || !language || event.thread || event.task || event.project || ruleId) throw new Error('Invalid system event')
+      const pending = this.store.state.entries.filter(e => e.source === 'system' && e.state === 'pending')
+      if (systemEvent === 'initialize_routes' && pending.length) return
+      const superseded = pending.find(e => e.systemEvent === 'initialize_routes')
+      this.store.commit(s => {
+        if (superseded) s.entries.find(e => e.id === superseded.id)!.state = 'ignored'
+        if (event.replaces) {
+          const previous = s.entries.find(e => e.id === event.replaces && e.evaluation && e.state === 'failed' && (e.source === 'system' || e.source === 'user'))
+          const task = previous && resumedGoal(s, previous)
+          if (!previous || (task && task.status !== 'blocked')) throw new Error('Inbox changed')
+          previous.state = 'ignored'
+          if (task) transition(task, 'dismissed')
+        }
+        s.entries.push({ id: event.id, at: Date.now(), source, triggerId: 'system', systemEvent, evaluation: language,
+          text: event.text, state: 'pending', isolated: true })
+      })
+      if (superseded && this.processing.includes(superseded.id)) this.notification?.abort()
+      this.emit(true)
+      this.schedule()
+      return
+    }
+    if (source === 'user') {
       if (event.project && !this.port.projects().some(p => p.id === event.project)) throw new Error('Workspace unavailable')
       this.store.commit(s => {
-        if (event.evaluation && event.replaces) {
-          const previous = s.entries.find(e => e.id === event.replaces && e.source === 'user' && e.evaluation && e.state === 'failed')
-          const task = previous && resumedGoal(s, previous)
-          if (!previous || task?.status !== 'blocked') throw new Error('Inbox changed')
-          previous.state = 'handled'
-          transition(task, 'dismissed')
-        }
         const thread = event.thread ? s.threads.find(t => t.id === event.thread) : undefined
         if (event.thread && (!thread || (event.project && thread.project !== event.project))) throw new Error('Unknown thread')
         const recent = event.task ? taskById(s, event.task) : undefined
@@ -654,7 +646,7 @@ export class PulseEngine {
           || (thread && !reference.links.some(l => l.thread === thread.id)))) throw new Error('Task reference unavailable')
         const project = event.project ?? thread?.project ?? reference?.project
         const entry: PulseEntry = { id: event.id, triggerId: 'user', at: Date.now(), ...(project && { project }), ...(event.thread && { thread: event.thread }),
-          ...(event.task && { task: event.task }), ...(event.evaluation && { evaluation: event.evaluation }), source, state: 'pending', text: event.text }
+          ...(event.task && { task: event.task }), source, state: 'pending', text: event.text }
         s.entries.push(entry)
         if (prior && (prior.task.status === 'completed' || prior.task.status === 'dismissed')) {
           entry.discussion = { id: prior.task.id, request: prior.text.slice(0, 600), status: prior.task.status, outcome: prior.task.reason }
@@ -689,7 +681,7 @@ export class PulseEngine {
   }
 
   private pending(): PulseEntry[] {
-    const all = this.store.state.entries.filter(e => e.state === 'pending' && !(e.evaluation && this.evaluating)
+    const all = this.store.state.entries.filter(e => e.state === 'pending'
       && (!e.automatic || this.store.state.rules.some(r => r.id === e.triggerId && r.enabled)))
     const urgent = all.find(e => e.source === 'user') ?? all.find(e => e.source === 'worker_ask')
     if (!urgent) {
@@ -735,46 +727,6 @@ export class PulseEngine {
     }, this.limits.batchMs)
   }
 
-  /** A submitted evaluation owns one inbox item. Normal dispatch stays available during calibration. */
-  private async evaluate(entry: PulseEntry, locale: 'zh' | 'en') {
-    const copy = evaluationReplies[locale]
-    const deadline = AbortSignal.timeout(this.limits.timeoutMs)
-    const prepareSignal = AbortSignal.any([this.lifetime.signal, deadline])
-    const epoch = this.routingEpoch
-    let count = 0
-    let text: string
-    let progress: EvaluationProgress | undefined
-    try {
-      const prepared = await bounded(this.port.prepare(this.store.state.config, this.activeThreadsByWorker(), true), prepareSignal)
-      if (epoch !== this.routingEpoch) throw new EvaluationError('changed')
-      this.prioritiesUsed = true
-      count = await this.priorities.evaluate(prepared, {
-        criteria: entry.text, signal: this.lifetime.signal,
-        progress: value => {
-          progress = value
-          this.evaluationProgress = { id: entry.id, ...value }
-          this.emit(true)
-        },
-      })
-      text = copy.success.replace('{n}', String(count))
-    } catch (error) {
-      if (this.lifetime.signal.aborted) return
-      const failure = evaluationError(error, 'preparation')
-      text = evaluationFailure(locale, failure, this.limits.timeoutMs, progress)
-    } finally {
-      this.evaluationProgress = undefined
-    }
-    if (this.lifetime.signal.aborted) return
-    this.store.commit(s => {
-      const request = s.entries.find(e => e.id === entry.id && e.state === 'pending')
-      const task = request && resumedGoal(s, request)
-      if (!request || task?.status !== 'analyzing') return
-      request.state = count ? 'handled' : 'failed'
-      transition(task, count ? 'completed' : 'blocked', text)
-      if (count) s.entries.push({ id: randomUUID(), source: 'router', state: 'notice', evaluation: locale, taskIds: [task.id], responseTo: entry.id, text, at: Date.now() })
-    })
-  }
-
   private async route() {
     const trace = randomUUID()
     const startedAt = Date.now()
@@ -783,9 +735,15 @@ export class PulseEngine {
     // Restart once for an incoming correction, then finish the claimed snapshot before taking more.
     const restarted = this.interrupted === batch[0]!.id
     this.interrupted = undefined
+    const event = batch[0]!
+    const systemEvent = event.source === 'system'
+    const copy = evaluationReplies[event.evaluation ?? 'zh']
+    let evaluation: RouteEvaluation | undefined
     const routingEpoch = this.routingEpoch
     const catalogEpoch = this.catalogEpoch
+    const staleCatalog = () => systemEvent && (routingEpoch !== this.routingEpoch || catalogEpoch !== this.catalogEpoch)
     const superseded = (epoch: number) => {
+      if (staleCatalog()) throw new Error(copy.changed)
       if (epoch !== this.epoch || routingEpoch !== this.routingEpoch) return true
       if (restarted) return false
       const latest = this.pending()
@@ -793,44 +751,20 @@ export class PulseEngine {
       if (changed) this.interrupted = batch[0]!.id
       return changed
     }
-    if (batch.some(e => e.evaluation || resumedGoal(this.store.state, e))) this.store.commit(s => {
+    if (batch.some(e => resumedGoal(this.store.state, e))) this.store.commit(s => {
       for (const e of batch) {
         if (e.source !== 'user' && !e.resume) continue
-        const task = resumedGoal(s, e) ?? (e.evaluation ? createGoal(s, [e]) : undefined)
+        const task = resumedGoal(s, e)
         if (task) transition(task, 'analyzing')
       }
     })
-    if (batch[0]?.evaluation) {
-      this.evaluating = this.evaluate(batch[0], batch[0].evaluation).catch(error => {
-        this.error = describe(error)
-      }).finally(() => {
-        this.evaluating = undefined
-        this.emit(true)
-        this.schedule()
-      })
-      return
-    }
     this.processing = batch.filter(e => e.source !== 'task_review').map(e => e.id)
     const priority = new AbortController()
     if (batch[0]?.source !== 'user') this.notification = priority
-    const deadline = AbortSignal.timeout(this.limits.timeoutMs)
-    const signal = AbortSignal.any([this.lifetime.signal, priority.signal, deadline])
+    const deadline = this.limits.timeoutMs > 0 ? AbortSignal.timeout(this.limits.timeoutMs) : undefined
+    const signal = AbortSignal.any([this.lifetime.signal, priority.signal, ...(deadline ? [deadline] : [])])
     const runtime = { build: PULSE_ROUTER_BUILD, timeoutMs: this.limits.timeoutMs }
     let phase: PulseTimeout['phase'] = 'prepare'
-    let lastStepStart = startedAt
-    let longestStepMs = 0
-    let repeatedReads = false
-    // Another lookup needs time for two model calls: the lookup and a final decision.
-    const beginStep = () => {
-      const now = Date.now()
-      longestStepMs = Math.max(longestStepMs, now - lastStepStart)
-      lastStepStart = now
-      phase = 'model'
-      if (repeatedReads) return 'repeated-reads'
-      if (this.step + 1 >= this.limits.steps) return 'step-limit'
-      if (now - startedAt + 2 * longestStepMs >= this.limits.timeoutMs) return 'time-budget'
-      return undefined
-    }
     this.step = 0
     this.error = ''
     this.liveRouter = {
@@ -841,14 +775,27 @@ export class PulseEngine {
       replyPreview: '',
       steps: [],
     }
+    const processMeta = (): PulseProcessMeta | undefined => {
+      const live = this.liveRouter
+      if (!live || (!live.reasoning.trim() && !live.steps.length)) return
+      return {
+        durationMs: Math.max(0, Date.now() - startedAt),
+        ...(live.reasoning.trim() && { reasoning: live.reasoning.trim().slice(-MAX_PERSIST_REASONING) }),
+        ...(live.steps.length && { steps: toPersistedSteps(live.steps) }),
+        model: (live.harness === 'dsh' ? live.model : [live.harness, live.model].filter(Boolean).join(' · '))?.slice(0, 256),
+        ...(live.effort && { effort: live.effort }),
+      }
+    }
     this.emit(true)
     try {
-      const snapshot = await bounded(this.port.prepare(this.store.state.config, this.activeThreadsByWorker()), signal)
+      const snapshot = await bounded(this.port.prepare(this.store.state.config, this.activeThreadsByWorker(), systemEvent), signal)
+      if (staleCatalog()) throw new Error(copy.changed)
       if (routingEpoch !== this.routingEpoch) return
       this.prioritiesUsed = true
       const review = batch[0]?.source === 'task_review' ? taskById(this.store.state, batch[0].id) : undefined
       const scope = review && (review.links.at(-1)?.duty ?? { profile: activeStrategy(this.store.state.config).id, id: 'general' })
-      const prepared = prioritize(snapshot, this.store.state, this.priorities.resolve(snapshot), scope)
+      const page = this.priorities.resolve(snapshot)
+      const prepared = systemEvent ? snapshot : prioritize(snapshot, this.store.state, page, scope)
       const duties = prepared.duties
       const { harness = 'dsh', provider, model, modelName, effort, strategy, models, workers, harnessLoad, routes, hints, leaders } = prepared
       if (models?.length) this.cachedModels = models
@@ -869,25 +816,80 @@ export class PulseEngine {
         if (effort) this.liveRouter.effort = effort
         this.emit(true)
       }
-      if (batch[0]?.source === 'task_review') {
+      const run = async (mode: string, system: string, input: string, tools: readonly ToolSchema[], execute: OrbitTools['execute']) => {
         phase = 'model'
-        await this.review(batch[0].id, prepared, signal, trace)
+        this.step = 1
+        const live = this.liveRouter
+        if (live) { live.step = this.step; live.phase = 'thinking'; this.emit(true) }
+        this.store.record({ trace, ...runtime, harness, model, mode, system, input, tools: tools.map(t => t.name) })
+        let closed = false
+        let pending = Promise.resolve()
+        const allowed = new Set(tools.map(t => t.name))
+        const active = () => !closed && !signal.aborted && routingEpoch === this.routingEpoch && (!systemEvent || catalogEpoch === this.catalogEpoch)
+        try {
+          const result = await bounded(this.port.runSession({
+            provider, model, harness, system, input, tools, signal, ...(effort && { effort }),
+            // Parallel calls can target the same staged config. Validate in arrival order.
+            execute: (name, args) => {
+              const call = pending.then(async () => {
+                if (!active() || !allowed.has(name) || !args || typeof args !== 'object' || Array.isArray(args)) {
+                  return { isError: true, result: { error: 'Unknown tool, invalid input or expired Orbit session' } }
+                }
+                phase = 'tool'
+                if (live) { live.phase = 'tool'; live.replyPreview = ''; live.step = ++this.step; this.emit(true) }
+                this.store.record({ trace, step: this.step, tool: name, arguments: args })
+                try {
+                  const response = await execute(name, args)
+                  if (!active()) return { isError: true, result: { error: 'Expired Orbit session' } }
+                  this.store.record({ trace, step: this.step, tool: name, ...response })
+                  return response
+                } catch (error) {
+                  return { isError: true, result: { error: describe(error) } }
+                } finally {
+                  phase = 'model'
+                  if (live && active()) { live.phase = 'thinking'; this.emit(true) }
+                }
+              })
+              pending = call.then(() => {}, () => {})
+              return call
+            },
+            onStream: delta => {
+              if (!active() || !live) return
+              const next = delta.type === 'reasoning' ? 'thinking' : 'replying'
+              const changed = live.phase !== next
+              live.phase = next
+              if (delta.type === 'reasoning') live.reasoning = appendBounded(live.reasoning, delta.text, MAX_LIVE_REASONING)
+              else live.replyPreview = appendBounded(live.replyPreview, delta.text, MAX_LIVE_TEXT)
+              this.emit(changed)
+            },
+          }), signal)
+          await bounded(pending, signal)
+          signal.throwIfAborted()
+          this.store.record({ trace, mode, text: result })
+          return result.trim()
+        } finally { closed = true }
+      }
+      if (batch[0]?.source === 'task_review') {
+        await this.review(batch[0].id, prepared, run)
         return
       }
-      const event = batch[0]!
+      if (systemEvent) {
+        if (!event.systemEvent || !event.evaluation || event.triggerId !== 'system' || event.automatic) throw new Error('Invalid system event')
+        const catalog = this.priorities.begin(snapshot, event.systemEvent === 'initialize_routes')
+        if (!catalog) {
+          if (event.systemEvent === 'evaluate_routes') throw new Error(copy.single)
+          this.store.commit(s => { s.entries.find(e => e.id === event.id)!.state = 'ignored' })
+          return
+        }
+        evaluation = new RouteEvaluation(catalog, this.port)
+      }
       if (event.automatic) {
         const rule = this.store.state.rules.find(r => r.spec && r.enabled && r.id === event.triggerId)
         if (!rule || (rule.project && !this.port.projects().some(p => p.id === rule.project))) throw new Error('Trigger or workspace unavailable')
         const harnesses = new Set(this.ext.workers.filter(w => w.kind === 'harness').map(w => w.id))
         const offer = eventInput(this.store.state, event, rule, routes, harnesses, duties)
         const input = JSON.stringify(offer)
-        phase = 'model'
-        this.step = 1
-        if (this.liveRouter) { this.liveRouter.step = 1; this.liveRouter.phase = 'thinking'; this.emit(true) }
-        this.store.record({ trace, mode: 'event', harness, model, system: eventPolicy, input, id: event.id })
-        const raw = await bounded(this.port.infer(provider, model, eventPolicy, input, signal, { harness, ...(effort && { effort }) }), signal)
-        signal.throwIfAborted()
-        this.store.record({ trace, mode: 'event', raw })
+        const raw = await run('event', eventPolicy, input, [], async () => ({ isError: true, result: {} }))
         if (routingEpoch !== this.routingEpoch) return
         if (rule.project && !this.port.projects().some(p => p.id === rule.project)) throw new Error('Workspace unavailable')
         this.store.commit(s => settleEvent(s, event.id, offer, raw, Date.now()))
@@ -895,7 +897,6 @@ export class PulseEngine {
         return
       }
       const seenReads = new Set<string>()
-      let recallPages = 0
       const applyModelPatch = (a: Extract<Action, { op: 'update_model_info' }>) => {
         const pricePerMillion = a.priceInput !== undefined || a.priceOutput !== undefined
           ? { input: a.priceInput ?? a.priceOutput ?? 0, output: a.priceOutput ?? a.priceInput ?? 0 }
@@ -966,8 +967,7 @@ export class PulseEngine {
         return [...shortlist]
       }
 
-      const native = harness === 'dsh' && typeof this.port.inferTurn === 'function'
-      const recent = recentChat(this.store.state, event.project, 8, 500)
+      const recent = systemEvent ? [] : recentChat(this.store.state, event.project, 8, 500)
       const identity = { harness, model, ...(provider && { provider }), ...(effort && { effort }) }
       const continuity = mayConfigure(batch) ? handoff(this.store.state, batch, identity) : undefined
       const controls = mayConfigure(batch) ? new RouterControls(this.priorities.editor(snapshot), snapshot, event.project, recent.map(e => e.id)) : undefined
@@ -975,7 +975,7 @@ export class PulseEngine {
       let stagedConfig: Ledger | undefined
       let draftVersion = 0
       const executeReadAction = async (
-        op: 'read_config' | 'recall' | 'find' | 'models' | 'inspect' | 'project_brief' | 'read_project_file' | 'research_model',
+        op: 'read_config' | 'recall' | 'find' | 'models' | 'inspect' | 'project_brief',
         args: Readonly<Record<string, unknown>>,
         project: string | undefined,
         projects: readonly Project[],
@@ -1000,9 +1000,8 @@ export class PulseEngine {
           if (!parsed.success || batch.some(e => e.source !== 'user')) return { isError: true, result: { error: 'Invalid or unauthorized recall request' } }
           const input = parsed.data
           const key = `recall:${JSON.stringify(input)}`
-          if (seenReads.has(key) || recallPages >= 3) return { duplicate: true, result: { tool: op, hint: 'Use the available excerpts; no more duplicate or additional lookups.' } }
+          if (seenReads.has(key)) return { duplicate: true, result: { tool: op, hint: 'This request was already answered. Use its excerpts or a different page.' } }
           seenReads.add(key)
-          recallPages++
           try {
             const page = await bounded(this.recall.query(input, project, signal), signal)
             this.liveRouter?.steps.push({ id: randomUUID(), kind: 'find', label: 'recall',
@@ -1133,6 +1132,45 @@ export class PulseEngine {
         return { isError: true, result: { error: 'No file or web work in the Router. Dispatch a Worker; only explicit user-provided model facts can be saved in a final action.' } }
       }
 
+      const systemContext = evaluation?.context(event)
+      const systemTool = async (name: string, args: Readonly<Record<string, unknown>>) => {
+        phase = 'tool'
+        signal.throwIfAborted()
+        const step: PulseLiveStep = { id: randomUUID(), at: Date.now(), state: 'running',
+          kind: name === 'research_model' ? 'research' : name === 'read_route_catalog' ? 'models' : 'tool', label: name.slice(0, 160) || 'tool' }
+        this.liveRouter?.steps.push(step)
+        this.emit(true)
+        let result: object
+        try {
+          if (!evaluation?.tools.some(t => t.name === name)) throw new Error('Unavailable for this system event')
+          result = await evaluation.call(name, args, signal)
+          signal.throwIfAborted()
+          step.state = 'done'
+          if (name === 'recommend_routes') step.detail = `${evaluation.count}/${evaluation.total}`
+          if (name === 'research_model' && typeof args.route === 'string') step.detail = args.route
+        } catch (error) {
+          signal.throwIfAborted()
+          step.state = 'error'
+          step.detail = describe(error).slice(0, 240)
+          result = { error: step.detail }
+        }
+        this.emit(true)
+        return { result, isError: step.state === 'error' }
+      }
+      const commitRecommendations = (turn: RouteEvaluation, reply: string) => {
+        signal.throwIfAborted()
+        if (routingEpoch !== this.routingEpoch || catalogEpoch !== this.catalogEpoch) throw new Error(copy.changed)
+        if (!turn.count) throw new Error(copy.missing)
+        const receipt = copy.success.replace('{n}', String(turn.count)).replace('{total}', String(turn.total))
+        const text = [receipt, reply.trim()].filter(Boolean).join('\n\n')
+        turn.publish()
+        this.store.commit(s => {
+          s.entries.find(e => e.id === event.id)!.state = 'handled'
+          s.entries.push({ id: randomUUID(), source: 'router', state: 'notice', evaluation: event.evaluation,
+            responseTo: event.id, process: processMeta(), text, at: Date.now() })
+        })
+      }
+
       const commitDecision = (
         planActions: readonly Action[],
         handled: readonly string[] | undefined,
@@ -1181,18 +1219,6 @@ export class PulseEngine {
             })
           }
         }
-        const processModelLabel = harness === 'dsh'
-          ? (modelName || model)
-          : [harness, modelName || model].filter(Boolean).join(' · ')
-        const processMeta: PulseProcessMeta | undefined = this.liveRouter && (
-          this.liveRouter.reasoning.trim() || this.liveRouter.steps.length > 0
-        ) ? {
-          durationMs: Math.max(0, Date.now() - startedAt),
-          ...(this.liveRouter.reasoning.trim() ? { reasoning: this.liveRouter.reasoning.trim().slice(-MAX_PERSIST_REASONING) } : {}),
-          ...(this.liveRouter.steps.length ? { steps: toPersistedSteps(this.liveRouter.steps) } : {}),
-          model: processModelLabel,
-          ...(effort ? { effort } : {}),
-        } : undefined
         const s = this.store.state
         this.store.commit(draft => {
           applyActions(
@@ -1203,7 +1229,7 @@ export class PulseEngine {
             watches(this.ext).map(t => t.id),
             handled ? [...handled] : [],
             [...projects],
-            processMeta,
+            processMeta(),
             'commit',
             duties,
             controls,
@@ -1237,538 +1263,246 @@ export class PulseEngine {
         this.emit(true)
         this.pump()
         if (source === 'user') {
+          if (!configChanged && controls && catalogEpoch === this.catalogEpoch) this.initializeRoutes(page, /[\u3400-\u9fff]/u.test(event.text) ? 'zh' : 'en')
           for (const rule of s.rules) if ((!rule.project || rule.project === project) && rule.enabled && rule.source === 'ai') {
             this.ext.dispatch('ai', { id: trace, ...(project && { project }), text: 'Dispatch completed' }, rule.id)
           }
         }
       }
 
-      // Native DSH turns keep earlier tool results in the message history.
-      if (native && this.port.inferTurn) {
-        const system = controls ? `${nativeRouterPolicy}\n${controlGuide}` : nativeRouterPolicy
-        const { project, source } = batch[0]!
-        const s = this.store.state
-        const epoch = this.epoch
-        const projects = this.port.projects()
-        const shortlist = buildShortlist(batch)
-        const turnMode: 'user' | 'worker_ask' | 'notify' =
-          source === 'user' ? 'user' : source === 'worker_ask' ? 'worker_ask' : 'notify'
-        const initialInput = packContext({
-          ...(project && { project: projects.find(p => p.id === project)?.name }),
-          projects: projects.map(p => this.port.projectSummary?.(p) ?? p),
-          strategy: strategy ?? activeStrategy(s.config).base,
-          customOrder: Boolean(s.config?.profile),
-          duties: dutyDirectory(duties),
-          ...(harnessLoad ? { harnessLoad } : {}),
-          inbox: batch.map(e => ({
-            id: e.id,
-            source: e.source,
-            text: e.text,
-            ...(e.project ? { project: e.project } : {}),
-            ...(e.thread ? { thread: e.thread } : {}),
-          })),
-          recent, clock, handoff: continuity,
-          ...readIndex(s, project, ''),
-          focus: focusSummary(s, project),
-          ...taskContext(s, batch),
-          capacity: this.capacity(workers),
-          routes: shortlist.slice(0, 14).map(i => compactRouteHint(hints[i]!)),
-          routeCount: routes.length,
-          sources: watches(this.ext).map(t => [t.id, t.description]),
-          watches: s.rules.filter(r => !r.spec && (!project || !r.project || r.project === project)).slice(-8),
-        })
+      const system = evaluation?.policy ?? (controls ? `${nativeRouterPolicy}\n${controlGuide}` : nativeRouterPolicy)
+      const { project, source } = batch[0]!
+      const s = this.store.state
+      const epoch = this.epoch
+      const projects = systemEvent ? [] : this.port.projects()
+      const shortlist = systemEvent ? [] : buildShortlist(batch)
+      const turnMode: 'user' | 'worker_ask' | 'notify' =
+        source === 'user' ? 'user' : source === 'worker_ask' ? 'worker_ask' : 'notify'
+      const initialInput = systemContext ? JSON.stringify(systemContext) : packContext({
+        ...(project && { project: projects.find(p => p.id === project)?.name }),
+        projects: projects.map(p => this.port.projectSummary?.(p) ?? p),
+        strategy: strategy ?? activeStrategy(s.config).base,
+        customOrder: Boolean(s.config?.profile),
+        duties: dutyDirectory(duties),
+        ...(harnessLoad ? { harnessLoad } : {}),
+        inbox: batch.map(e => ({
+          id: e.id,
+          source: e.source,
+          text: e.text,
+          ...(e.project ? { project: e.project } : {}),
+          ...(e.thread ? { thread: e.thread } : {}),
+          ...(e.task ? { task: e.task } : {}),
+        })),
+        recent, clock, handoff: continuity,
+        ...readIndex(s, project, ''),
+        focus: focusSummary(s, project),
+        ...taskContext(s, batch),
+        capacity: this.capacity(workers),
+        routes: shortlist.slice(0, 14).map(i => compactRouteHint(hints[i]!)),
+        routeCount: routes.length,
+        sources: watches(this.ext).map(t => [t.id, t.description]),
+        watches: s.rules.filter(r => !r.spec && (!project || !r.project || r.project === project)).slice(-8),
+      })
 
-        const messages: RequestMessage[] = [
-          { role: 'user', content: [{ type: 'text', text: initialInput }] },
-        ]
-        const stagedActions: Action[] = []
-        const rejected = new Map<string, string>()
-        const mapMutationTool = (name: string, rawArgs: Readonly<Record<string, unknown>>): { action?: Action; error?: string; preview?: object } => {
-          const allowedUser = turnMode === 'user'
-          const allowedWorkerAsk = turnMode === 'worker_ask'
-          const rawIds = rawArgs.ids ?? (batch.length === 1 ? [batch[0]!.id] : undefined)
-          if (['start_thread', 'send_thread', 'steer_thread'].includes(name) && !rawIds) return { error: 'Specify exact ids for a multi-task inbox' }
-          const resolveProjArg = (val: unknown): unknown => {
-            if (typeof val !== 'string' || !val.trim()) return undefined
-            return resolveProjectMatch(projects, val)?.id ?? val.trim()
-          }
-          let candidate: Record<string, unknown>
-          switch (name) {
-            case 'update_model_info':
-              if (!controls) return { error: 'Model updates require an explicit user request' }
-              candidate = { ...rawArgs, op: name }
-              break
-            case 'write_config':
-            case 'edit_strategy':
-            case 'register_trigger':
-            case 'manage_trigger': {
-              if (!controls) return { error: 'Only current user messages can change Orbit settings' }
-              candidate = { ...rawArgs, op: name }
-              break
-            }
-            case 'answer_task':
-            case 'wait_task':
-            case 'block_task': {
-              if (!allowedUser) return { error: 'Only claimed user tasks can be changed' }
-              candidate = { ...rawArgs, op: name }
-              break
-            }
-            case 'start_thread': {
-              if (!allowedUser) return { error: 'start_thread is only allowed for user messages' }
-              const rawRoute = typeof rawArgs.route === 'string' && /^\d+$/u.test(rawArgs.route.trim())
-                ? Number(rawArgs.route.trim())
-                : rawArgs.route
-              const resolvedProj = resolveProjArg(rawArgs.project)
-              candidate = {
-                op: 'start',
-                title: rawArgs.title,
-                route: rawRoute,
-                duty: rawArgs.duty,
-                why: rawArgs.why,
-                ids: rawIds,
-                ...(resolvedProj !== undefined ? { project: resolvedProj } : {}),
-                ...(rawArgs.brief !== undefined ? { brief: rawArgs.brief } : {}),
-                ...(rawArgs.independent !== undefined ? { independent: rawArgs.independent } : {}),
-                ...(rawArgs.focus !== undefined ? { focus: rawArgs.focus } : {}),
-                ...(rawArgs.plan !== undefined ? { plan: rawArgs.plan } : {}),
-                ...(rawArgs.notify !== undefined ? { notify: rawArgs.notify } : {}),
-              }
-              break
-            }
-            case 'send_thread': {
-              if (!allowedUser && !allowedWorkerAsk) return { error: 'send_thread is not allowed for automatic notifications' }
-              const targetThread = typeof rawArgs.thread === 'string' && rawArgs.thread.trim()
-                ? rawArgs.thread.trim()
-                : (allowedWorkerAsk ? batch[0]?.thread : undefined)
-              candidate = {
-                op: 'send',
-                ...(rawArgs.continueTask !== undefined ? { continueTask: rawArgs.continueTask } : {}),
-                thread: targetThread,
-                ids: rawIds,
-                ...(rawArgs.brief !== undefined ? { brief: rawArgs.brief } : {}),
-              }
-              break
-            }
-            case 'steer_thread': {
-              if (!allowedUser) return { error: 'steer_thread is only allowed for user messages' }
-              candidate = {
-                op: 'steer',
-                ...(rawArgs.continueTask !== undefined ? { continueTask: rawArgs.continueTask } : {}),
-                thread: rawArgs.thread,
-                ids: rawIds,
-                ...(rawArgs.brief !== undefined ? { brief: rawArgs.brief } : {}),
-              }
-              break
-            }
-            case 'stop_thread': {
-              if (!allowedUser) return { error: 'stop_thread is only allowed for user messages' }
-              candidate = { op: 'stop', thread: rawArgs.thread }
-              break
-            }
-            case 'manage_focus': {
-              candidate = { ...rawArgs, op: 'manage_focus' }
-              break
-            }
-            case 'remember': {
-              if (!allowedUser) return { error: 'remember is only allowed for user messages' }
-              const resolvedProj = resolveProjArg(rawArgs.project)
-              candidate = {
-                op: 'remember',
-                tags: rawArgs.tags,
-                body: rawArgs.body,
-                ...(resolvedProj !== undefined ? { project: resolvedProj } : {}),
-                ...(rawArgs.thread !== undefined ? { thread: rawArgs.thread } : {}),
-                ...(rawArgs.id !== undefined ? { id: rawArgs.id } : {}),
-                ...(rawArgs.revision !== undefined ? { revision: rawArgs.revision } : {}),
-              }
-              break
-            }
-            case 'watch': {
-              if (!allowedUser) return { error: 'watch is only allowed for user messages' }
-              const resolvedProj = resolveProjArg(rawArgs.project)
-              candidate = {
-                op: 'watch',
-                source: rawArgs.source,
-                instruction: rawArgs.instruction,
-                ...(resolvedProj !== undefined ? { project: resolvedProj } : {}),
-                ...(rawArgs.thread !== undefined ? { thread: rawArgs.thread } : {}),
-                ...(rawArgs.minutes !== undefined ? { minutes: rawArgs.minutes } : {}),
-                ...(rawArgs.repeat !== undefined ? { repeat: rawArgs.repeat } : {}),
-              }
-              break
-            }
-            case 'unwatch': {
-              if (!allowedUser) return { error: 'unwatch is only allowed for user messages' }
-              candidate = { op: 'unwatch', id: rawArgs.id }
-              break
-            }
-            default:
-              return { error: `Unknown tool: ${name}` }
-          }
-          const parsed = actionSchema.safeParse(candidate)
-          if (!parsed.success) {
-            return { error: parsed.error.issues.map(i => `${i.path.join('.') || 'arg'}: ${i.message}`).join('; ') }
-          }
-          // Dry-run against a cloned ledger so invalid route/project/thread errors surface immediately to the model.
-          const trialActions: Action[] = [...stagedActions, parsed.data]
-          try {
-            const draft = structuredClone(this.store.state)
-            const preview = applyActions(
-              draft,
-              batch,
-              trialActions,
-              routes,
-              watches(this.ext).map(t => t.id),
-              [],
-              projects,
-              undefined,
-              'preview',
-              duties,
-              controls,
-            )
-            if (controlTools.some(t => t.name === name)) {
-              stagedConfig = draft
-              draftVersion++
-              return { action: parsed.data, ...(preview && { preview }) }
-            }
-          } catch (err) {
-            return { error: describe(err) }
-          }
-          return { action: parsed.data }
+      const stagedActions: Action[] = []
+      const rejected = new Map<string, string>()
+      const mapMutationTool = (name: string, rawArgs: Readonly<Record<string, unknown>>): { action?: Action; error?: string; preview?: object } => {
+        const allowedUser = turnMode === 'user'
+        const allowedWorkerAsk = turnMode === 'worker_ask'
+        const rawIds = rawArgs.ids ?? (batch.length === 1 ? [batch[0]!.id] : undefined)
+        if (['start_thread', 'send_thread', 'steer_thread'].includes(name) && !rawIds) return { error: 'Specify exact ids for a multi-task inbox' }
+        const resolveProjArg = (val: unknown): unknown => {
+          if (typeof val !== 'string' || !val.trim()) return undefined
+          return resolveProjectMatch(projects, val)?.id ?? val.trim()
         }
-
-        while (this.step < this.limits.steps) {
-          signal.throwIfAborted()
-          const finalize = beginStep()
-          const instruction = finalize && messages.length > 1
-            ? 'Final decision: no more lookups. Use the available evidence to reply, dispatch authorized work, or ask for clarification. Do not repeat staged actions.'
-            : undefined
-          if (instruction) messages.push({ role: 'user', content: [{ type: 'text', text: instruction }] })
-          const trimmed = windowMessages(messages, stagedActions)
-          const stepTools = buildRouterToolSchemas({ mode: turnMode, allowReads: !finalize, allowControls: !!controls, workerFeedback: source === 'worker' && Boolean(batch[0]?.thread) })
-          this.store.record({
-            trace,
-            ...runtime,
-            finalize,
-            step: ++this.step,
-            harness,
-            provider,
-            model,
-            ...(effort ? { effort } : {}),
-            mode: 'native-tools',
-            ...(instruction ? { instruction } : {}),
-            tools: stepTools.map(tool => tool.name),
-            messageCount: messages.length,
-            ...(trimmed && { compactedMessages: messages }),
-            ...(this.step === 1 ? { system, input: initialInput } : {}),
-          })
-          if (this.liveRouter) {
-            this.liveRouter.step = this.step
-            this.liveRouter.phase = 'thinking'
-            this.liveRouter.replyPreview = ''
-            this.emit(true)
+        let candidate: Record<string, unknown>
+        switch (name) {
+          case 'update_model_info':
+            if (!controls) return { error: 'Model updates require an explicit user request' }
+            candidate = { ...rawArgs, op: name }
+            break
+          case 'write_config':
+          case 'edit_strategy':
+          case 'register_trigger':
+          case 'manage_trigger': {
+            if (!controls) return { error: 'Only current user messages can change Orbit settings' }
+            candidate = { ...rawArgs, op: name }
+            break
           }
-          let stepText = ''
-          const turn = await bounded(this.port.inferTurn({
-            provider,
-            model,
-            system,
-            messages,
-            tools: stepTools,
-            signal,
-            ...(effort ? { effort } : {}),
-            onStream: delta => {
-              if (signal.aborted || !this.liveRouter) return
-              if (delta.type === 'reasoning') {
-                const firstChunk = !this.liveRouter.reasoning
-                this.liveRouter.phase = 'thinking'
-                this.liveRouter.reasoning = appendBounded(this.liveRouter.reasoning, delta.text, MAX_LIVE_REASONING)
-                this.emit(firstChunk)
-              } else if (delta.type === 'text') {
-                const enteringReply = this.liveRouter.phase !== 'replying'
-                stepText = appendBounded(stepText, delta.text, MAX_LIVE_TEXT)
-                this.liveRouter.phase = 'replying'
-                this.liveRouter.replyPreview = stepText
-                this.emit(enteringReply)
-              } else if (delta.type === 'tool-call') {
-                this.liveRouter.phase = 'tool'
-                this.emit(true)
-              }
-            },
-          }), signal)
-          signal.throwIfAborted()
-          this.store.record({
-            trace,
-            step: this.step,
-            text: turn.text.slice(0, 2000),
-            toolCalls: turn.toolCalls.map(tc => ({ name: tc.name, arguments: tc.arguments })),
-          })
-          if (superseded(epoch)) {
-            return
+          case 'answer_task':
+          case 'wait_task':
+          case 'block_task': {
+            if (!allowedUser) return { error: 'Only claimed user tasks can be changed' }
+            candidate = { ...rawArgs, op: name }
+            break
           }
-          messages.push(turn.message)
-
-          if (turn.toolCalls.length > 0) {
-            if (this.liveRouter) {
-              this.liveRouter.phase = 'tool'
-              this.emit(true)
+          case 'start_thread': {
+            if (!allowedUser) return { error: 'start_thread is only allowed for user messages' }
+            const rawRoute = typeof rawArgs.route === 'string' && /^\d+$/u.test(rawArgs.route.trim())
+              ? Number(rawArgs.route.trim())
+              : rawArgs.route
+            const resolvedProj = resolveProjArg(rawArgs.project)
+            candidate = {
+              op: 'start',
+              title: rawArgs.title,
+              route: rawRoute,
+              duty: rawArgs.duty,
+              why: rawArgs.why,
+              ids: rawIds,
+              ...(resolvedProj !== undefined ? { project: resolvedProj } : {}),
+              ...(rawArgs.brief !== undefined ? { brief: rawArgs.brief } : {}),
+              ...(rawArgs.independent !== undefined ? { independent: rawArgs.independent } : {}),
+              ...(rawArgs.focus !== undefined ? { focus: rawArgs.focus } : {}),
+              ...(rawArgs.plan !== undefined ? { plan: rawArgs.plan } : {}),
+              ...(rawArgs.notify !== undefined ? { notify: rawArgs.notify } : {}),
             }
-            let anyRead = false
-            let anyError = false
-            let allDuplicates = true
-            const invalid = new Set<string>()
-            for (const tc of turn.toolCalls) {
-              if (finalize && !stepTools.some(tool => tool.name === tc.name)) {
-                throw new Error('Router requested an unavailable tool in the final decision')
-              }
-              const args = tc.arguments ?? {}
-              if (
-                tc.name === 'read_config'
-                || tc.name === 'recall'
-                || tc.name === 'find'
-                || tc.name === 'models'
-                || tc.name === 'inspect'
-                || tc.name === 'project_brief'
-                || tc.name === 'read_project_file'
-                || tc.name === 'research_model'
-              ) {
-                anyRead = true
-                const exec = await executeReadAction(tc.name, args, project, projects)
-                if (!exec.duplicate) allDuplicates = false
-                if (exec.isError) anyError = true
-                messages.push(createToolResultMessage({
-                  callId: tc.id,
-                  content: [{ type: 'text', text: JSON.stringify(exec.result) }],
-                  isError: Boolean(exec.isError),
-                }))
-              } else {
-                allDuplicates = false
-                const mapped = mapMutationTool(tc.name, args)
-                if (mapped.error || !mapped.action) {
-                  if (finalize) throw new Error(mapped.error ?? 'Invalid final tool call')
-                  if (controlTools.some(t => t.name === tc.name) || tc.name === 'update_model_info') {
-                    invalid.add(tc.name)
-                    rejected.set(tc.name, mapped.error ?? 'Invalid configuration change')
-                  }
-                  anyError = true
-                  messages.push(createToolResultMessage({
-                    callId: tc.id,
-                    content: [{ type: 'text', text: JSON.stringify({ ok: false, error: mapped.error ?? 'Invalid tool call',
-                      ...(rejected.has(tc.name) && { hint: 'Correct this rejected tool call before finishing or the transaction will not save.' }) }) }],
-                    isError: true,
-                  }))
-                } else {
-                  if (!invalid.has(tc.name)) rejected.delete(tc.name)
-                  stagedActions.push(mapped.action)
-                  if (mapped.preview) this.store.record({ trace, step: this.step, callId: tc.id, staged: mapped.action.op, preview: mapped.preview })
-                  const routeInfo = mapped.action.op === 'start' ? routes[mapped.action.route] : undefined
-                  messages.push(createToolResultMessage({
-                    callId: tc.id,
-                    content: [{
-                      type: 'text',
-                      text: JSON.stringify({
-                        ok: true,
-                        staged: mapped.action.op,
-                        ...(mapped.preview && { preview: mapped.preview }),
-                        ...(mapped.action.op === 'start' ? { title: mapped.action.title, route: routeInfo } : {}),
-                        ...(mapped.action.op === 'send' || mapped.action.op === 'steer' || mapped.action.op === 'stop' ? { thread: mapped.action.thread } : {}),
-                      }),
-                    }],
-                    isError: false,
-                  }))
-                }
-              }
+            break
+          }
+          case 'send_thread': {
+            if (!allowedUser && !allowedWorkerAsk) return { error: 'send_thread is not allowed for automatic notifications' }
+            const targetThread = typeof rawArgs.thread === 'string' && rawArgs.thread.trim()
+              ? rawArgs.thread.trim()
+              : (allowedWorkerAsk ? batch[0]?.thread : undefined)
+            candidate = {
+              op: 'send',
+              ...(rawArgs.continueTask !== undefined ? { continueTask: rawArgs.continueTask } : {}),
+              thread: targetThread,
+              ids: rawIds,
+              ...(rawArgs.brief !== undefined ? { brief: rawArgs.brief } : {}),
             }
-            repeatedReads = allDuplicates
-            this.emit(true)
-            const taskActionsOnly = stagedActions.length > 0 && stagedActions.every(a => ['answer_task', 'wait_task', 'block_task'].includes(a.op))
-            const assigned = new Set(stagedActions.flatMap(a => 'ids' in a ? a.ids : []))
-            const dispatched = batch.every(item => assigned.has(item.id))
-            if (!finalize && (anyRead || anyError || (!dispatched && !taskActionsOnly && turn.text.trim().length < 20))) continue
+            break
           }
-
-          if (rejected.size) throw new Error([...rejected.values()].join('; '))
-          let finalText = turn.text.trim()
-          if (!finalize && !stagedActions.length && continuity && this.step === 1 && (continuity.notebook || finalText.length > 520)) {
-            const instruction = continuity.notebook ?? 'Do not solve the task yourself. Dispatch work now; only answer coordination or ask a brief necessary question.'
-            this.store.record({ trace, step: this.step, instruction })
-            messages.push({ role: 'user', content: [{ type: 'text', text: instruction }] })
-            continue
-          }
-          if (!finalText && stagedActions.length && stagedActions.every(a => ['answer_task', 'wait_task', 'block_task'].includes(a.op))) {
-            commitDecision(stagedActions, [], batch, projects, source, project)
-            return
-          }
-          if (!finalText) {
-            if (stagedActions.length > 0) {
-              const dispatched = stagedActions
-                .filter((a): a is Extract<Action, { op: 'start' }> => a.op === 'start')
-                .map(a => `「${a.title}」`)
-              finalText = dispatched.length
-                ? `已安排后台线程 ${dispatched.join('、')} 处理你的请求。`
-                : '已处理你的请求。'
-            } else if (!finalize) {
-              messages.push({ role: 'user', content: [{ type: 'text', text: '请直接用自然语言回复用户，不要留空。' }] })
-              continue
-            } else {
-              throw new Error('Router returned no answer or task decision')
+          case 'steer_thread': {
+            if (!allowedUser) return { error: 'steer_thread is only allowed for user messages' }
+            candidate = {
+              op: 'steer',
+              ...(rawArgs.continueTask !== undefined ? { continueTask: rawArgs.continueTask } : {}),
+              thread: rawArgs.thread,
+              ids: rawIds,
+              ...(rawArgs.brief !== undefined ? { brief: rawArgs.brief } : {}),
             }
+            break
           }
-          const finalActions: Action[] = [...stagedActions, { op: 'reply', text: finalText.slice(0, 3990) }]
-          commitDecision(finalActions, [], batch, projects, source, project)
-          return
-        }
-        throw new Error('Router step limit reached')
-      }
-
-      // Path B: External harness / legacy JSON-protocol fallback (deduplicated full-turn read cache, compact routes).
-      const system = controls ? `${policy}\n${externalControlGuide}` : policy
-      const readHistory: object[] = []
-      const selectResultsWindow = (): object[] => {
-        const picked: object[] = []
-        let used = 0
-        for (let i = readHistory.length - 1; i >= 0; i--) {
-          const item = readHistory[i]!
-          const len = JSON.stringify(item).length
-          if (used + len > MAX_FALLBACK_RESULTS_CHARS) break
-          picked.push(item)
-          used += len
-        }
-        return picked.reverse()
-      }
-
-      while (this.step < this.limits.steps) {
-        signal.throwIfAborted()
-        const { project, source } = batch[0]!
-        const s = this.store.state
-        const epoch = this.epoch
-        const shortlist = buildShortlist(batch)
-        const projects = this.port.projects()
-        const projectItems = projects.map(p => this.port.projectSummary?.(p) ?? p)
-        const finalize = beginStep()
-        const input = packContext({
-          ...(project && { project: projects.find(p => p.id === project)?.name }),
-          projects: projectItems,
-          strategy: strategy ?? activeStrategy(s.config).base,
-          customOrder: Boolean(s.config?.profile),
-          duties: dutyDirectory(duties),
-          ...(harnessLoad ? { harnessLoad } : {}),
-          inbox: batch,
-          recent, clock, handoff: continuity,
-          ...readIndex(s, project, ''),
-          focus: focusSummary(s, project),
-          ...taskContext(s, batch),
-          capacity: this.capacity(workers),
-          routes: shortlist.slice(0, 14).map(i => compactRouteHint(hints[i]!)),
-          routeCount: routes.length,
-          sources: watches(this.ext).map(t => [t.id, t.description]),
-          watches: s.rules.filter(r => !r.spec && (!project || !r.project || r.project === project)).slice(-10),
-          results: selectResultsWindow(),
-          ...(seenReads.size ? { completedReads: [...seenReads] } : {}),
-          ...(finalize ? { mustFinalize: true } : {}),
-        })
-        this.store.record({ trace, ...runtime, finalize, step: ++this.step, harness, provider, model, ...(effort ? { effort } : {}), system, input })
-        if (this.liveRouter) {
-          this.liveRouter.step = this.step
-          this.liveRouter.phase = 'thinking'
-          this.emit(true)
-        }
-        let rawAccum = ''
-        const raw = await bounded(this.port.infer(provider, model, system, input, signal, {
-          harness,
-          ...(effort ? { effort } : {}),
-          onStream: delta => {
-            if (signal.aborted || !this.liveRouter) return
-            if (delta.type === 'reasoning') {
-              const firstChunk = !this.liveRouter.reasoning
-              this.liveRouter.phase = 'thinking'
-              this.liveRouter.reasoning = appendBounded(this.liveRouter.reasoning, delta.text, MAX_LIVE_REASONING)
-              this.emit(firstChunk)
-            } else {
-              rawAccum += delta.text
-              const preview = extractPartialReply(rawAccum)
-              if (preview && preview !== this.liveRouter.replyPreview) {
-                const enteringReply = this.liveRouter.phase !== 'replying'
-                this.liveRouter.phase = 'replying'
-                this.liveRouter.replyPreview = preview
-                this.emit(enteringReply)
-              }
+          case 'stop_thread': {
+            if (!allowedUser) return { error: 'stop_thread is only allowed for user messages' }
+            candidate = { op: 'stop', thread: rawArgs.thread }
+            break
+          }
+          case 'manage_focus': {
+            candidate = { ...rawArgs, op: 'manage_focus' }
+            break
+          }
+          case 'remember': {
+            if (!allowedUser) return { error: 'remember is only allowed for user messages' }
+            const resolvedProj = resolveProjArg(rawArgs.project)
+            candidate = {
+              op: 'remember',
+              tags: rawArgs.tags,
+              body: rawArgs.body,
+              ...(resolvedProj !== undefined ? { project: resolvedProj } : {}),
+              ...(rawArgs.thread !== undefined ? { thread: rawArgs.thread } : {}),
+              ...(rawArgs.id !== undefined ? { id: rawArgs.id } : {}),
+              ...(rawArgs.revision !== undefined ? { revision: rawArgs.revision } : {}),
             }
-          },
-        }), signal)
-        signal.throwIfAborted()
-        this.store.record({ trace, step: this.step, raw })
-        if (superseded(epoch)) {
-          // A superseded snapshot must not consume the next batch's retry budget.
-          return
+            break
+          }
+          case 'watch': {
+            if (!allowedUser) return { error: 'watch is only allowed for user messages' }
+            const resolvedProj = resolveProjArg(rawArgs.project)
+            candidate = {
+              op: 'watch',
+              source: rawArgs.source,
+              instruction: rawArgs.instruction,
+              ...(resolvedProj !== undefined ? { project: resolvedProj } : {}),
+              ...(rawArgs.thread !== undefined ? { thread: rawArgs.thread } : {}),
+              ...(rawArgs.minutes !== undefined ? { minutes: rawArgs.minutes } : {}),
+              ...(rawArgs.repeat !== undefined ? { repeat: rawArgs.repeat } : {}),
+            }
+            break
+          }
+          case 'unwatch': {
+            if (!allowedUser) return { error: 'unwatch is only allowed for user messages' }
+            candidate = { op: 'unwatch', id: rawArgs.id }
+            break
+          }
+          default:
+            return { error: `Unknown tool: ${name}` }
         }
+        const parsed = actionSchema.safeParse(candidate)
+        if (!parsed.success) {
+          return { error: parsed.error.issues.map(i => `${i.path.join('.') || 'arg'}: ${i.message}`).join('; ') }
+        }
+        // Dry-run against a cloned ledger so invalid route/project/thread errors surface immediately to the model.
+        const trialActions: Action[] = [...stagedActions, parsed.data]
         try {
-          const plan = parseDecision(raw)
-          if (!plan.done) {
-            if (finalize) throw new Error('Router requested more reads in the final decision')
-            if (this.liveRouter) this.liveRouter.phase = 'tool'
-            let allDuplicates = plan.actions.length > 0
-            for (const a of plan.actions) {
-              if (
-                a.op === 'read_config'
-                || a.op === 'recall'
-                || a.op === 'find'
-                || a.op === 'models'
-                || a.op === 'inspect'
-                || a.op === 'project_brief'
-                || a.op === 'read_project_file'
-                || a.op === 'research_model'
-              ) {
-                const exec = await executeReadAction(a.op, a, project, projects)
-                if (!exec.duplicate) {
-                  allDuplicates = false
-                  readHistory.push(exec.result)
-                }
-              }
-            }
-            repeatedReads = allDuplicates
-            if (allDuplicates) {
-              readHistory.push({
-                notice: 'All requested reads were already fetched in results above. Respond now with done:true.',
-              })
-            }
-            this.emit(true)
-            continue
+          const draft = structuredClone(this.store.state)
+          const preview = applyActions(
+            draft,
+            batch,
+            trialActions,
+            routes,
+            watches(this.ext).map(t => t.id),
+            [],
+            projects,
+            undefined,
+            'preview',
+            duties,
+            controls,
+          )
+          if (controlTools.some(t => t.name === name)) {
+            stagedConfig = draft
+            draftVersion++
+            return { action: parsed.data, ...(preview && { preview }) }
           }
-          if (!finalize && continuity && this.step === 1 && plan.actions.every(a => a.op === 'reply')
-            && (continuity.notebook || plan.actions.some(a => a.op === 'reply' && a.text.length > 520))) {
-            readHistory.push({ notice: continuity.notebook ?? 'Delegate substantive work now. Only reply directly for coordination.' })
-            continue
-          }
-          commitDecision(plan.actions, plan.handled, batch, projects, source, project)
-        } catch (error) {
-          if (finalize || signal.aborted || isPulseTimeout(error)) throw error
-          readHistory.push({ rejected: describe(error) })
-          this.liveRouter?.steps.push({
-            id: randomUUID(),
-            kind: 'status',
-            label: 'Retrying decision',
-            detail: describe(error),
-            state: 'error',
-            at: Date.now(),
-          })
-          this.emit(true)
-          continue
+        } catch (err) {
+          return { error: describe(err) }
         }
+        return { action: parsed.data }
+      }
+
+      const tools = evaluation?.tools ?? buildRouterToolSchemas({ mode: turnMode, allowControls: !!controls,
+        workerFeedback: source === 'worker' && Boolean(batch[0]?.thread) })
+      const text = await run(systemEvent ? 'system' : 'dispatch', system, initialInput, tools, async (name, args) => {
+        if (evaluation) return systemTool(name, args)
+        switch (name) {
+          case 'read_config': case 'recall': case 'find': case 'models': case 'inspect': case 'project_brief':
+            return executeReadAction(name, args, project, projects)
+        }
+        const { action, preview, error } = mapMutationTool(name, args)
+        if (!action) {
+          const reason = error ?? 'Invalid tool call'
+          if (controlTools.some(t => t.name === name) || name === 'update_model_info') rejected.set(name, reason)
+          return { isError: true, result: { error: reason } }
+        }
+        rejected.delete(name)
+        stagedActions.push(action)
+        return { result: { ok: true, staged: action.op, ...(preview && { preview }),
+          ...(action.op === 'start' && { title: action.title, route: routes[action.route] }),
+          ...((action.op === 'send' || action.op === 'steer' || action.op === 'stop') && { thread: action.thread }) } }
+      })
+      if (superseded(epoch)) return
+      if (evaluation) {
+        if (!evaluation.count && !text) throw new Error(copy.empty)
+        commitRecommendations(evaluation, text)
         return
       }
-      throw new Error(`Router step limit: ${JSON.stringify(readHistory.at(-1) ?? '')}`)
+      if (rejected.size) throw new Error([...rejected.values()].join('; '))
+      if (text) stagedActions.push({ op: 'reply', text })
+      if (!stagedActions.length) throw new Error('Router returned no answer or task decision')
+      commitDecision(stagedActions, [], batch, projects, source, project)
     } catch (error) {
       if (priority.signal.aborted || this.lifetime.signal.aborted) return
-      const timeout: PulseTimeout | undefined = deadline.aborted || isPulseTimeout(error)
-        ? { kind: deadline.aborted ? 'deadline' : 'upstream', phase, step: this.step, elapsedMs: Math.max(0, Date.now() - startedAt) }
+      const timeout: PulseTimeout | undefined = deadline?.aborted || isPulseTimeout(error)
+        ? { kind: deadline?.aborted ? 'deadline' : 'upstream', phase, step: this.step, elapsedMs: Math.max(0, Date.now() - startedAt) }
         : undefined
       const automatic = batch[0]?.automatic
-      this.error = automatic ? '' : timeout ?? describe(error)
+      this.error = automatic || systemEvent ? '' : timeout ?? describe(error)
+      if (systemEvent) this.priorities.failed(evaluation?.key)
       this.store.commit(s => {
         for (const item of batch) {
           const task = resumedGoal(s, item)
-          const reason = automatic ? 'Trigger routing failed' : timeout ? timeoutMessage : describe(error)
+          const safeFailure = staleCatalog() ? copy.changed : error instanceof Error && [copy.changed, copy.missing, copy.empty, copy.single].includes(error.message) ? error.message : copy.failure
+          const reason = systemEvent ? timeout ? copy.timeout : safeFailure : automatic ? 'Trigger routing failed' : timeout ? timeoutMessage : describe(error)
           if (item.source === 'task_review' && task?.status === 'review') {
             task.retryReview = true
             transition(task, 'blocked', reason)
@@ -1795,6 +1529,7 @@ export class PulseEngine {
               rule.health = rule.project && !this.port.projects().some(p => p.id === rule.project) ? 'workspace' : 'routing'
             }
           }
+          if (systemEvent) entry.process = processMeta()
           entry.failure = reason.slice(0, 500)
           entry.state = 'failed'
         }
@@ -1808,9 +1543,9 @@ export class PulseEngine {
     }
   }
 
-  private async review(id: string, prepared: RouterPrepareResult, signal: AbortSignal, trace: string) {
+  private async review(id: string, prepared: RouterPrepareResult, run: RunNativeSession) {
     const epoch = this.routingEpoch
-    const { harness = 'dsh', provider, model, effort, routes } = prepared
+    const { routes } = prepared
     const task = taskById(this.store.state, id)
     if (task?.status !== 'review') return
     const plan = prepared.duties?.[0]
@@ -1818,38 +1553,17 @@ export class PulseEngine {
     const input = reviewInput(this.store.state, task, routes, new Set(this.ext.workers.filter(w => w.kind === 'harness').map(w => w.id)), hints)
     if (plan) { input.strategy = prepared.strategy!; input.customOrder = plan.manual }
     const tools = reviewTools(input)
-    const native = harness === 'dsh' && this.port.inferTurn
-    const system = native ? reviewPolicy : `${reviewPolicy} Return a single JSON object {"op":"accept_task" or "block_task", "reroute_task" or "verify_task","id":"...","reason":"..."}. Include integer route only for verify_task (verifiers) or reroute_task (alternatives). No other fields.`
-    const options = { harness, ...(effort && { effort }) }
-    let rejected: string | undefined
-    while (this.step < Math.min(2, this.limits.steps)) {
-      const text = JSON.stringify({ ...input, rejected })
-      this.store.record({ trace, step: ++this.step, harness, model, mode: 'task-review', system, input: text, tools: tools.map(t => t.name) })
-      if (this.liveRouter) {
-        this.liveRouter.step = this.step
-        this.liveRouter.phase = 'thinking'
-        this.emit(true)
-      }
-      const turn = native ? await bounded(native.call(this.port, { provider, model, system, signal, tools, ...(effort && { effort }),
-        messages: [{ role: 'user', content: [{ type: 'text', text }] }] }), signal) : undefined
-      const raw = turn ? turn.toolCalls : await bounded(this.port.infer(provider, model, system, text, signal, options), signal)
-      signal.throwIfAborted()
-      this.store.record({ trace, step: this.step, mode: 'task-review', raw })
-      let decision
-      try {
-        const candidate = typeof raw === 'string' ? JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gu, ''))
-          : raw.length === 1 ? { ...raw[0]!.arguments, op: raw[0]!.name } : undefined
-        decision = parseReview(candidate, input)
-      } catch (error) {
-        rejected = describe(error)
-        continue
-      }
-      if (this.routingEpoch !== epoch) return
-      this.store.commit(s => applyReview(s, input, decision, routes))
-      this.pump()
-      return
-    }
-    throw new Error(`Review needs a valid decision: ${rejected}`)
+    let accepted: ReturnType<typeof parseReview> | undefined
+    await run('task-review', reviewPolicy, JSON.stringify(input), tools, async (name, args) => {
+      if (accepted) return { isError: true, result: { error: 'Review already decided' } }
+      accepted = parseReview({ ...args, op: name }, input)
+      return { result: { ok: true } }
+    })
+    if (this.routingEpoch !== epoch) return
+    const decision = accepted
+    if (!decision) throw new Error('Review needs a valid decision')
+    this.store.commit(s => applyReview(s, input, decision, routes))
+    this.pump()
   }
 
   private pump() {

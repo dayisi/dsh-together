@@ -1,7 +1,7 @@
 /** Durable task transitions. A dispatch receipt is not an acceptance receipt. */
 import type { ArchivedTask, Ledger, PulseEntry, PulseTask, PulseThread } from './protocol.ts'
 
-/** @param s Draft ledger. @param entry Legacy one-to-one request or an explicitly submitted evaluation. */
+/** @param s Draft ledger. @param entry Legacy one-to-one user request. */
 export function receiveTask(s: Ledger, entry: PulseEntry) {
   ;(s.tasks ??= []).push({ id: entry.id, ...(entry.project && { project: entry.project }), updated: entry.at, status: 'received', links: [] })
 }

@@ -2,8 +2,28 @@
 import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import { foldSurface, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import * as sessionModule from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
+
+type FoldSurfaceFn = (events: readonly SessionEvent[], projections: unknown) => { readonly nodes: readonly number[] }
+
+let cachedFoldSurface: Promise<FoldSurfaceFn> | undefined
+
+async function resolveFoldSurface(): Promise<FoldSurfaceFn> {
+  const fromSession = (sessionModule as { readonly foldSurface?: unknown }).foldSurface
+  if (typeof fromSession === 'function') return fromSession as FoldSurfaceFn
+  // DSH 0.3 moved `foldSurface` from `@deepseek-ai/dsh-session` to `@deepseek-ai/dsh-session-store`.
+  const storePkg = '@deepseek-ai/dsh-session-store'
+  const store = await import(storePkg) as { readonly foldSurface?: unknown }
+  if (typeof store.foldSurface === 'function') return store.foldSurface as FoldSurfaceFn
+  throw new Error('foldSurface is unavailable in this DSH runtime')
+}
+
+function getFoldSurface(): Promise<FoldSurfaceFn> {
+  cachedFoldSurface ??= resolveFoldSurface()
+  return cachedFoldSurface
+}
 import { isHarness } from '../harness-ids.ts'
 import type { Project, PulseThread, RecallPage, RecallRequest } from './protocol.ts'
 import { RecallIndex, type HistoryMessage } from './recall-index.ts'
@@ -183,6 +203,7 @@ export class PulseRecall {
             const writer = index.sync(session, scope)
             const events = obs.events
             // A replacement may cite extra sources that are still visible.
+            const foldSurface = await getFoldSurface()
             const { nodes } = foldSurface(events, currentSessionMessageProjections)
             let rows: HistoryMessage[] = []
             let chars = 0

@@ -51,10 +51,24 @@ interface ToolEntryView {
   readonly parameters?: unknown
 }
 
+/** Structural view of a DSH 0.3+ `ToolStep` snapshot captured for one turn. */
+export interface ToolStepSnapshot {
+  readonly agent: unknown
+  readonly declarations: readonly ToolEntryView[]
+  declares(definition: unknown): boolean
+}
+
+interface ToolStepClass {
+  capture(tools: Pick<ToolSchemasView, 'getAll'>, agent: unknown): ToolStepSnapshot
+}
+
 interface ToolSchemasView {
   resolve?(context: { agent: unknown; modelSelection: NativeToolSelection; signal: AbortSignal }): Promise<ToolAdmission>
   schemas?(scope?: unknown, toolSet?: ToolAdmission): readonly ToolEntryView[]
+  get?(name: string, scope?: unknown): unknown
   getAll?(scope?: unknown): readonly ToolEntryView[]
+  setRoot?(registry: unknown): () => void
+  guard?(guard: unknown): () => void
   /**
    * Execute a BATCH of calls. The service owns complete batch settlement: one
    * call is still a one-element batch, and the outcome arrives as
@@ -64,11 +78,39 @@ interface ToolSchemasView {
     calls: readonly ToolCallBlock[]
     agent?: unknown
     toolSet?: ToolAdmission
+    toolStep?: ToolStepSnapshot
     signal: AbortSignal
   }): Promise<{ results: readonly SettledToolResult[] }>
 }
 
 const admissionOwners = new WeakMap<ToolAdmission, unknown>()
+
+/**
+ * Turn-scoped tool admission backed by a DSH 0.3+ `ToolStep` snapshot.
+ * Binds both catalog enumeration and tool execution to the exact agent and
+ * definitions captured when the turn began.
+ */
+export class StepAdmission implements ToolAdmission {
+  constructor(readonly step: ToolStepSnapshot) {}
+
+  view(): ReadonlyMap<string, unknown> {
+    return new Map(this.step.declarations.map(entry => [entry.name, entry]))
+  }
+
+  /**
+   * Return the captured step after verifying it belongs to the executing agent.
+   * @param agent - Agent attempting to read or execute tools under this admission.
+   * @returns The agent-bound tool step snapshot.
+   */
+  forAgent(agent: unknown): ToolStepSnapshot {
+    if (this.step.agent !== agent) throw new Error('the DSH tool step belongs to another agent')
+    return this.step
+  }
+
+  dispose(): void {
+    admissionOwners.delete(this)
+  }
+}
 
 function serviceIdentity(service: unknown): unknown {
   // Cordis creates caller-scoped proxies; only the original identifies a service.
@@ -149,6 +191,7 @@ export function dshToolCatalog(lookup: ServiceLookup, agent?: unknown, toolSet?:
   })
   if (toolSet !== undefined) {
     assertDshToolAdmission(lookup, toolSet)
+    if (toolSet instanceof StepAdmission) return toolSet.forAgent(agent).declarations.map(toEntry)
     if (tools === undefined || typeof tools.schemas !== 'function') throw new Error('the DSH tool catalog is unavailable')
     return tools.schemas(agent, toolSet).map(toEntry)
   }
@@ -162,8 +205,32 @@ export function dshToolCatalog(lookup: ServiceLookup, agent?: unknown, toolSet?:
   }
 }
 
+/** Test whether a `tools` service exposes the DSH 0.3+ root-registry contract. */
+function isStepEnforcingToolsService(tools: ToolSchemasView, toolsCtor: unknown): boolean {
+  if (typeof toolsCtor === 'function' && tools instanceof (toolsCtor as new (...args: never[]) => unknown)) return true
+  return typeof tools.setRoot === 'function' && typeof tools.guard === 'function' && typeof tools.get === 'function'
+}
+
+/** Optional test/host hook to load the DSH 0.3+ ToolStep constructor. */
+async function loadToolStepApi(): Promise<{ readonly toolsCtor?: unknown; readonly toolStep?: ToolStepClass }> {
+  // Keep dynamic module specifiers opaque to tsc so building against DSH 0.1/0.2
+  // (which lack `./pipeline` or `ToolStep`) remains type-safe.
+  const toolsPkg = '@deepseek-ai/dsh-tools'
+  const pipelinePkg = '@deepseek-ai/dsh-tools/pipeline'
+  const [api, pipeline] = await Promise.all([
+    import(toolsPkg).catch(() => undefined) as Promise<{ ToolsService?: unknown } | undefined>,
+    import(pipelinePkg).catch(() => undefined) as Promise<{ ToolStep?: ToolStepClass } | undefined>,
+  ])
+  return {
+    ...(api?.ToolsService === undefined ? {} : { toolsCtor: api.ToolsService }),
+    ...(pipeline?.ToolStep === undefined ? {} : { toolStep: pipeline.ToolStep }),
+  }
+}
+
 /**
- * Capture native admission, or disable registry sharing on pre-admission hosts.
+ * Capture native admission for one turn: uses `tools.resolve()` on DSH 0.2.x,
+ * or captures a `ToolStep` snapshot on DSH 0.3+, and disables registry sharing
+ * on pre-admission hosts that expose neither contract.
  * @param lookup Optional registry service store.
  * @param agent Agent owning this external turn.
  * @param selection Captured native route, required only when admission is supported.
@@ -171,11 +238,33 @@ export function dshToolCatalog(lookup: ServiceLookup, agent?: unknown, toolSet?:
  * @returns An owned native set, or undefined when the service/API is absent.
  * @throws When an available admission API fails or returns an invalid set.
  */
-export async function resolveDshToolAdmission(lookup: ServiceLookup, agent: unknown, selection: Partial<NativeToolSelection> | undefined, signal: AbortSignal): Promise<ToolAdmission | undefined> {
+export async function resolveDshToolAdmission(
+  lookup: ServiceLookup,
+  agent: unknown,
+  selection: Partial<NativeToolSelection> | undefined,
+  signal: AbortSignal,
+  loader: () => Promise<{ readonly toolsCtor?: unknown; readonly toolStep?: ToolStepClass }> = loadToolStepApi,
+): Promise<ToolAdmission | undefined> {
   const tools = (lookup as unknown as { get(name: string): unknown }).get('tools') as ToolSchemasView | undefined
   signal.throwIfAborted()
-  // Old registries retain ordinary provider work, never no-toolSet tool execution.
-  if (tools === undefined || tools.resolve === undefined) return undefined
+  if (tools === undefined) return undefined
+  if (tools.resolve === undefined) {
+    // Only capture a step when the host service enforces step declarations.
+    if (agent === undefined || typeof tools.getAll !== 'function' || typeof tools.execute !== 'function') return undefined
+    const { toolsCtor, toolStep } = await loader()
+    signal.throwIfAborted()
+    if (typeof toolStep?.capture !== 'function' || !isStepEnforcingToolsService(tools, toolsCtor)) return undefined
+    let captured: ToolStepSnapshot
+    try {
+      captured = toolStep.capture(tools, agent)
+    } catch (error: unknown) {
+      if (error instanceof Error && error.name === 'ToolRegistryUnavailableError') return undefined
+      throw error
+    }
+    const admission = new StepAdmission(captured)
+    admissionOwners.set(admission, serviceIdentity(tools))
+    return admission
+  }
   if (typeof tools.resolve !== 'function') throw new Error('invalid DSH tools.resolve API; update the host before sharing tools')
   const admitted = await tools.resolve({ agent, modelSelection: nativeToolSelection(selection), signal })
   if (typeof admitted?.view !== 'function' || typeof admitted?.dispose !== 'function') throw new Error('invalid native tool admission result')
@@ -214,7 +303,9 @@ export async function executeDshTool(
   const settled = await withSharedToolReview(options, () => tools.execute({
     calls: [{ id: options.callId, name: options.name, arguments: options.arguments }],
     ...(options.agent === undefined ? {} : { agent: options.agent }),
-    ...(options.toolSet === undefined ? {} : { toolSet: options.toolSet }),
+    ...(options.toolSet instanceof StepAdmission
+      ? { toolStep: options.toolSet.forAgent(options.agent) }
+      : options.toolSet === undefined ? {} : { toolSet: options.toolSet }),
     signal: options.signal,
   }))
   const result = settled.results.find(entry => entry.callId === options.callId)?.result

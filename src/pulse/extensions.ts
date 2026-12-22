@@ -1,6 +1,6 @@
 /** Trusted host extensions provide data sources or workers, never model-defined code. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { PulseRoute, Project } from './protocol.ts'
+import type { PulseRoute, Project, SystemEvent } from './protocol.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { togetherPulse: PulseRegistry }
@@ -8,8 +8,9 @@ declare module '@deepseek-ai/cordis' {
 
 export interface PulseSignal {
   id: string; task?: string | undefined; project?: string | undefined; text: string; thread?: string | undefined
-  /** Only the authenticated user channel can submit an evaluation. */
-  evaluation?: 'zh' | 'en' | undefined
+  /** Interpreted only on the private built-in system channel. */
+  systemEvent?: SystemEvent
+  language?: 'zh' | 'en'
   replaces?: string | undefined
 }
 export interface PulseTrigger {
@@ -51,7 +52,9 @@ export interface PulseWorker {
 
 /** Scope-bound registry. Disposing a source invalidates late callbacks. */
 export class PulseExtensions {
-  private readonly inputs = new Map<string, PulseTrigger>()
+  private readonly inputs = new Map<string, PulseTrigger>([
+    ['system', { id: 'system', description: 'Orbit system events' }],
+  ])
   private readonly executors = new Map<string, PulseWorker>()
   private receiver: ((source: string, event: PulseSignal, ruleId?: string) => void) | undefined
 
@@ -91,7 +94,7 @@ export class PulseExtensions {
 
   registerTrigger(source: PulseTrigger) {
     const id = source.id
-    if (['router', 'task_review', 'worker_ask'].includes(id)) throw new Error('Orbit: protected source')
+    if (['system', 'router', 'task_review', 'worker_ask'].includes(id)) throw new Error('Orbit: protected source')
     const release = this.add(this.inputs, source)
     try {
       const dispose = source.subscribe?.(event => {

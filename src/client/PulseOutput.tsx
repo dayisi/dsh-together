@@ -81,17 +81,17 @@ export function PulseOutput({ run, live, labels, t }: {
     pause(undefined)
   }
   const hasMore = offset > 0 && Boolean(run)
-  return <div className={css.output} data-expanded={expanded || undefined}>
+  return <div className={css.output} data-expanded={expanded || undefined} data-live={Boolean(live) || undefined}>
     {(overflow || expanded || hasMore || paused) && <div className={css.outputControls}>
-      {live && <button type="button" aria-expanded={expanded} onClick={() => expand(!expanded)}>
+      {live && <button type="button" className={css.outputCtrlBtn} aria-expanded={expanded} onClick={() => expand(!expanded)}>
         <IconChevronDownOutlineRegular size={12} className={css.processChevron} data-open={expanded || undefined} />
-        {t(expanded ? 'pulse.progress.less' : 'pulse.progress.more')}
+        <span>{t(expanded ? 'pulse.progress.less' : 'pulse.progress.more')}</span>
       </button>}
-      {expanded && (hasMore || failed || loading) && <button type="button" disabled={loading}
+      {expanded && (hasMore || failed || loading) && <button type="button" className={css.outputCtrlBtn} disabled={loading}
         onClick={() => void load(text ? { text, offset } : undefined)}>
         {t(loading ? 'pulse.progress.loading' : failed ? 'pulse.progress.retry' : 'pulse.progress.earlier')}
       </button>}
-      {live && paused && <button type="button" className={css.outputLatest} onClick={latest}>{t('pulse.progress.latest')}</button>}
+      {live && paused && <button type="button" className={`${css.outputCtrlBtn} ${css.outputLatest}`} onClick={latest}>{t('pulse.progress.latest')}</button>}
     </div>}
     <div ref={list} className={css.liveWorkerStream} tabIndex={0} role="region" aria-label={t('pulse.liveStream')}
       data-fade={following && overflow && !expanded || undefined}
@@ -102,7 +102,7 @@ export function PulseOutput({ run, live, labels, t }: {
         if (!atBottom && !paused) pause({ offset, text })
         if (atBottom && paused && !loading) latest()
       }}>
-      <div ref={content}>
+      <div ref={content} className={css.liveWorkerStreamInner}>
         {text && <MarkdownText text={text} streaming={Boolean(live)} labels={labels} />}
       </div>
     </div>

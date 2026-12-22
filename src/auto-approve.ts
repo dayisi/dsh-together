@@ -528,9 +528,14 @@ export class AutoApproveReviewer {
     if (first !== undefined && first !== '') this.observedLocale = first
   }
 
+  /** @returns Active user approval locale (`'zh'` or `'en'`). */
+  locale(): ApprovalPromptLocale {
+    return resolveApprovalLocale(this.ctx, this.observedLocale)
+  }
+
   /** @returns Built-in read-only system prompt matching the user's current locale. */
   private resolvedSystemPrompt(): string {
-    return approvalSystemPromptFor(resolveApprovalLocale(this.ctx, this.observedLocale))
+    return approvalSystemPromptFor(this.locale())
   }
 
   /** @returns current settings with the active locale's read-only system prompt. */
@@ -622,6 +627,9 @@ export class AutoApproveReviewer {
     const settings = await this.store.read()
     request.signal?.throwIfAborted()
     const permission = this.permission(request.session)
+    if (permission.sandbox === 'danger-full-access' && permission.approval === 'never') {
+      return { decision: 'allow', reason: 'Full access mode permits all tool calls.' }
+    }
     if (permission.approval === 'never') return { decision: 'deny', reason: 'This session cannot request approval.' }
     const action = request.action === undefined || request.action === ''
       ? sharedToolReviewAction(request.session, request.toolName, request.callId) ?? reviewSubjectAction(request.session, request.callId)

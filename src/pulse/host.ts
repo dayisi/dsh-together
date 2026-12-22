@@ -1,25 +1,22 @@
 /** Adapt the official workspace, model and session services without mounting a second agent preset. */
-import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { runRouterSession } from './native-session.ts'
 import { basename, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
-import { BlockAssembler, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { HarnessCatalog } from '../catalog.ts'
-import { HARNESS_IDS, isExternalHarness, isHarness } from '../harness-ids.ts'
+import { HARNESS_IDS, isExternalHarness, isHarness, isRouterHarness } from '../harness-ids.ts'
 import { createModelInsightStore } from '../model-insight-store.ts'
 import { blendedPrice, compareModelCosts, indexModelInsights, type ModelInsight, type ModelInsights, matchModelInsight, MODEL_INSIGHT_METRICS, rankModelScores } from '../model-insights.ts'
 import type { NativeQuota } from '../native-quota.ts'
 import type { NativeQuotaStore } from '../native-quota-store.ts'
 import { readRemoteBridgeSettings } from '../remote-bridge.ts'
 import type { FederatedHarnessRuntime } from '../runtime.ts'
-import type { HarnessEvent, HarnessId } from '../contracts.ts'
+import type { HarnessId } from '../contracts.ts'
 import { selectMemberModel } from '../team-official.ts'
 import { harnessAvailable, modelAvailable } from '../selection-availability.ts'
 import type { RouterPort } from './engine.ts'
-import { EvaluationError, streamError } from './evaluation-copy.ts'
 import { PulseExtensions, type PulseJob } from './extensions.ts'
 import { openLocalModelOverrides, type LocalModelOverride, type LocalModelOverridePatch } from './model-overrides.ts'
 import { preferenceBonus, preferences, routeKey, routeWeights } from './route-policy.ts'
@@ -651,11 +648,10 @@ export function createPulseHost(ctx: Context, runtime: FederatedHarnessRuntime, 
     },
     async prepare(config?: PulseRouterConfig, activeByWorker: Readonly<Record<string, number>> = {}, preview = false) {
       const mode: PulseStrategyMode = config?.mode ?? 'balanced'
-      const currentProjects = projects()
       const [enabledRaw] = await Promise.all([
         richCatalog.load(),
         refreshExternalMetadata(),
-        preview ? undefined : workspaceProfiles.warm(currentProjects, 250),
+        preview ? undefined : workspaceProfiles.warm(projects(), 250),
       ])
       const enabledGroups = filterEnabledModels(enabledRaw)
       const nativeModels = new Map(enabledGroups.flatMap(group => group.models.map(m =>
@@ -678,10 +674,6 @@ export function createPulseHost(ctx: Context, runtime: FederatedHarnessRuntime, 
         const supported = (id: string | undefined): id is string =>
           Boolean(id) && (!efforts?.length || efforts.some(e => e.id === id))
         if (supported(preferred)) return preferred
-        if (fallback && /^(?:high|xhigh|max|ultra)$/iu.test(fallback) && efforts?.length) {
-          const snappy = efforts.find(e => /^(?:medium|balanced|low)$/iu.test(e.id))
-          if (snappy) return snappy.id
-        }
         if (supported(fallback)) return fallback
         return undefined
       }
@@ -691,7 +683,7 @@ export function createPulseHost(ctx: Context, runtime: FederatedHarnessRuntime, 
         requestedModel: string | undefined,
         requestedEffort: string | undefined,
       ): ResolvedRouterTarget | undefined => {
-        if (!isExternalHarness(harnessId)) return undefined
+        if (!isExternalHarness(harnessId) || !isRouterHarness(harnessId)) return undefined
         const extProvider = runtime.provider(harnessId)
         if (!extProvider || !harnessAvailable(settings, harnessId)) return undefined
         const rows = catalog.peek(harnessId)?.models ?? extProvider.info.models
@@ -748,6 +740,7 @@ export function createPulseHost(ctx: Context, runtime: FederatedHarnessRuntime, 
       let target: ResolvedRouterTarget | undefined
       if (requestedHarness && isExternalHarness(requestedHarness)) {
         target = pickExternalTarget(requestedHarness, config?.model, config?.effort)
+        if (!target) throw new Error(`Isolated Router session unavailable: ${requestedHarness}`)
       }
       if (!target) {
         target = pickDshTarget(
@@ -756,7 +749,7 @@ export function createPulseHost(ctx: Context, runtime: FederatedHarnessRuntime, 
           config?.effort,
         )
       }
-      if (!target) {
+      if (!target && !requestedHarness) {
         // Graceful fallback when DSH has no enabled models: pick the first available external harness.
         for (const h of HARNESS_IDS) {
           if (!isExternalHarness(h)) continue
@@ -884,149 +877,7 @@ export function createPulseHost(ctx: Context, runtime: FederatedHarnessRuntime, 
         ...(preview && { candidates }),
       }
     },
-    async inferTurn({ provider, model, system, messages, tools, signal, effort, onStream, evaluation }) {
-      const llm = ctx.get('llm')
-      if (!llm && evaluation) throw new EvaluationError('unavailable')
-      if (!llm) throw new Error('DSH LLM service unavailable')
-      const reasoningActive = Boolean(effort && effort !== 'off')
-      const assembler = new BlockAssembler()
-      const announcedToolCalls = new Set<string>()
-      let finished = false
-      for await (const chunk of llm.stream({
-        provider,
-        model,
-        system,
-        messages: [...messages],
-        ...(tools.length ? { tools: [...tools] } : {}),
-        temperature: 0,
-        maxTokens: reasoningActive ? 8192 : 4096,
-        signal,
-        ...(effort ? { reasoningEffort: ReasoningEffortId(effort) } : {}),
-      })) {
-        assembler.push(chunk)
-        if (chunk.type === 'reasoning-delta') {
-          onStream?.({ type: 'reasoning', text: chunk.text })
-        } else if (chunk.type === 'text-delta') {
-          onStream?.({ type: 'text', text: chunk.text })
-        } else if (chunk.type === 'tool-call-delta' && chunk.name && !announcedToolCalls.has(chunk.id)) {
-          announcedToolCalls.add(chunk.id)
-          onStream?.({ type: 'tool-call', id: chunk.id, name: chunk.name })
-        } else if (chunk.type === 'finish') {
-          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-            if (evaluation) throw streamError(chunk.reason.failure, chunk.reason.kind === 'aborted')
-            throw new Error(`Router: ${chunk.reason.failure?.code ?? chunk.reason.kind} ${chunk.reason.failure?.status ?? ''}`.trim())
-          }
-          finished = true
-        }
-      }
-      if (evaluation && !finished) throw new EvaluationError('stream')
-      if (!finished) throw new Error('Incomplete router stream')
-      if (evaluation && assembler.finish.kind === 'max-tokens') throw new EvaluationError('truncated')
-      const message = assembler.message({
-        provider,
-        model,
-        ...(assembler.replayState ? { replayState: assembler.replayState } : {}),
-      })
-      const text = message.content
-        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-        .map(b => b.text)
-        .join('')
-        .trim()
-      if (evaluation && !text) {
-        const reasoning = message.content.some(b => b.type === 'reasoning' && b.text.trim())
-        throw new EvaluationError(reasoning ? 'reasoning' : 'empty')
-      }
-      const toolCalls = message.content
-        .filter((b): b is Extract<typeof b, { type: 'tool-call' }> => b.type === 'tool-call')
-        .map(b => {
-          let parsedArgs: Record<string, unknown> = {}
-          if (typeof b.arguments === 'string' && b.arguments.trim()) {
-            try {
-              const parsed = JSON.parse(b.arguments)
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                parsedArgs = parsed as Record<string, unknown>
-              }
-            } catch {
-              parsedArgs = {}
-            }
-          }
-          return { id: b.id, name: b.name, arguments: parsedArgs }
-        })
-      return { message, text, toolCalls }
-    },
-    async infer(provider, model, system, input, signal, options) {
-      const harness = options?.harness
-      if (harness && isExternalHarness(harness)) {
-        const extProvider = runtime.provider(harness)
-        if (!extProvider && options?.evaluation) throw new EvaluationError('unavailable')
-        if (!extProvider) throw new Error(`External router harness unavailable: ${harness}`)
-        const routerHome = join(root, 'pulse', 'router-home')
-        mkdirSync(routerHome, { recursive: true })
-        const dshSessionId = `pulse-router-${randomUUID()}` as SessionId
-        const stubAgent = {
-          id: dshSessionId,
-          session: { id: dshSessionId, header: { cwd: routerHome } },
-        } as unknown as Agent
-        let streamedText = ''
-        let finalText = ''
-        const emit = (event: HarnessEvent) => {
-          if (event.type === 'assistant-delta') {
-            if (event.channel === 'reasoning') {
-              options?.onStream?.({ type: 'reasoning', text: event.text })
-            } else {
-              streamedText += event.text
-              options?.onStream?.({ type: 'text', text: event.text })
-            }
-          } else if (event.type === 'assistant') {
-            const text = event.content
-              .filter((c): c is { type: 'text'; text: string } => c.type === 'text' && typeof c.text === 'string')
-              .map(c => c.text)
-              .join('')
-              .trim()
-            if (text) finalText = text
-          }
-        }
-        try {
-          await extProvider.runTurn({
-            dshSessionId,
-            agent: stubAgent,
-            cwd: routerHome,
-            mode: 'default',
-            permission: { sandbox: 'read-only', approval: 'never', network: false, autoApprove: false },
-            allowSubagents: false,
-            ...(model ? { model } : {}),
-            ...(options?.effort ? { effort: options.effort } : {}),
-            unifiedPrompt: system,
-            prompt: input,
-            images: [],
-            currentMessages: [],
-            signal,
-            emit,
-            steering: () => {},
-            interaction: {
-              approve: async () => false,
-              ask: async () => ({ selected: [] }),
-            },
-          })
-        } finally {
-          await extProvider.closeSession?.(dshSessionId).catch(() => undefined)
-        }
-        const resultText = (finalText || streamedText).trim()
-        if (!resultText) {
-          if (options?.evaluation) throw new EvaluationError('empty')
-          throw new Error(`Empty response from external router harness (${harness})`)
-        }
-        return resultText
-      }
-      const turn = await port.inferTurn!({
-        provider, model, system, signal, tools: [],
-        messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
-        ...(options?.effort && { effort: options.effort }),
-        ...(options?.evaluation && { evaluation: true }),
-        onStream: delta => { if (delta.type !== 'tool-call') options?.onStream?.(delta) },
-      })
-      return turn.text
-    },
+    runSession: request => runRouterSession(ctx, runtime, join(root, 'pulse', 'router-home'), request),
   }
   return { ext, port }
 }

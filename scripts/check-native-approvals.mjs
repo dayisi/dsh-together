@@ -11,14 +11,19 @@ if (!/^0\.[23]\.\d+(?:-(?:rc|alpha)\.\d+)?$/u.test(version ?? '')) {
 }
 const root = new URL('../', import.meta.url)
 const manifest = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
+const legacy = /^0\.2\.[0-2](?:[-.]|$)/u.test(version)
 const packages = [
-  'agent', 'brand', 'commands', 'compaction-basic', 'llm', 'scope', 'sdk-protocol', 'session',
-  'session-projection', 'subprocess', 'system-prompt', 'timeout', 'tools', 'typert-protocol', 'user-approval',
-  ...version.startsWith('0.2.') ? ['tool-executor-native'] : ['session-data', 'session-store'],
+  'agent', 'brand', 'commands', 'compaction-basic', 'credentials', 'jobs', 'llm', 'permission-presets',
+  'scope', 'sdk-protocol', 'session', 'session-format-catalog', 'session-projection', 'subprocess',
+  'system-prompt', 'timeout', 'tool-todo', 'tools', 'typert-protocol', 'user-approval', 'util-values',
+  ...legacy ? ['tool-executor-native'] : ['session-data', 'session-store'],
 ]
 const dependencies = Object.fromEntries(packages.map(name => [`@deepseek-ai/dsh-${name}`, version]))
 for (const name of ['@modelcontextprotocol/sdk', 'vscode-jsonrpc', 'zod', 'undici']) {
   if (manifest.dependencies[name]) dependencies[name] = manifest.dependencies[name]
+}
+for (const name of ['croner', 'imapflow', 'jsep']) {
+  if (manifest.devDependencies[name]) dependencies[name] = manifest.devDependencies[name]
 }
 dependencies.esbuild = manifest.devDependencies.esbuild
 const cwd = await mkdtemp(join(tmpdir(), 'together-dsh-'))
@@ -37,6 +42,11 @@ try {
       platform: 'node', format: 'esm', target: 'node22', packages: 'external', bundle: true,
       tsconfigRaw: { compilerOptions: { target: 'ES2022' } },
       define: { __TOGETHER_VERSION__: JSON.stringify(manifest.version) },
+    })
+    await build({
+      entryPoints: [fileURLToPath(new URL('src/shared-tool-catalog.ts', root))], outfile: join(cwd, 'shared-tool-catalog.mjs'),
+      platform: 'node', format: 'esm', target: 'node22', packages: 'external', bundle: true,
+      tsconfigRaw: { compilerOptions: { target: 'ES2022' } },
     })
   } finally {
     // The esbuild service holds its executable open on Windows until it stops.

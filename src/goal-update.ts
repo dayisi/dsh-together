@@ -11,6 +11,7 @@
 
 import { executeDshTool } from './shared-tool-catalog.ts'
 import type { ServiceLookup } from './permissions.ts'
+import type { ToolAdmission } from './shared-tool-turn.ts'
 
 /** Goal state the update dispatch needs: the registry view's identity slice. */
 interface CurrentGoal {
@@ -37,6 +38,7 @@ export async function executeGoalUpdate(
   lookup: ServiceLookup,
   options: {
     readonly agent: unknown
+    readonly toolSet?: ToolAdmission
     readonly args: unknown
     readonly signal: AbortSignal
     readonly callId: string
@@ -79,6 +81,7 @@ export async function executeGoalUpdate(
       ...(action === 'blocked' ? { blocked_reason: reason } : {}),
     },
     agent: options.agent,
+    ...(options.toolSet === undefined ? {} : { toolSet: options.toolSet }),
     signal: options.signal,
     callId: options.callId,
   })

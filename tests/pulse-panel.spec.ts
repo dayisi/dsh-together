@@ -1064,13 +1064,13 @@ it('opens an editable evaluation draft without posting, preserves the inbox, and
   await launch()
   expect(input().value).toBe(zh['pulse.route.evaluationPrompt'])
   await change('textarea', '')
-  expect(container.querySelector(`button[aria-label="${zh['pulse.route.sendEvaluation']}"]`)?.hasAttribute('disabled')).toBe(true)
+  expect(container.querySelector(`button[aria-label="${zh['pulse.route.trigger']}"]`)?.hasAttribute('disabled')).toBe(true)
   await change('textarea', '重视代码质量')
   expect(commands).toHaveLength(0)
   failSend = true
-  await click(zh['pulse.route.sendEvaluation'])
+  await click(zh['pulse.route.trigger'])
   expect(input().value).toBe('重视代码质量')
-  expect(commands[0]).toEqual({ op: 'evaluate', id: expect.any(String), evaluation: 'zh', text: '重视代码质量' })
+  expect(commands[0]).toEqual({ op: 'trigger_system', systemEvent: 'evaluate_routes', language: 'zh', id: expect.any(String), text: '重视代码质量' })
   failSend = false
   await act(async () => { Simulate.keyDown(input(), { key: 'Enter' }) })
   expect(commands[1]).toEqual(commands[0])
@@ -1104,21 +1104,83 @@ it('shows a full evaluation notice, reopens the exact request without a call, an
   expect(input().value).toBe(text)
   expect(commands).toHaveLength(0)
   await change('textarea', '改为优先考虑速度')
-  await click(zh['pulse.route.sendEvaluation'])
-  expect(commands).toEqual([{ op: 'evaluate', id: expect.any(String), replaces: 'bad', evaluation: 'zh', text: '改为优先考虑速度' }])
+  await click(zh['pulse.route.trigger'])
+  expect(commands).toEqual([{ op: 'trigger_system', systemEvent: 'evaluate_routes', language: 'zh', id: expect.any(String), replaces: 'bad', text: '改为优先考虑速度' }])
   expect(input().value).toBe('还有个普通问题')
 })
 
-it('explains missing legacy diagnostics and renders progress on the matching evaluation only', async () => {
+it('keeps legacy failure messages while showing a current system event outside user bubbles with the default live Router', async () => {
   view.entries.push({ id: 'old', at: 1, state: 'failed', evaluation: 'zh', source: 'user', text: '旧请求' },
-    { id: 'new', at: 2, state: 'pending', evaluation: 'zh', source: 'user', text: '新请求' })
+    { id: 'new', at: 2, state: 'pending', evaluation: 'zh', source: 'system', triggerId: 'system', systemEvent: 'evaluate_routes', text: '新请求' })
   view.tasks = [{ id: 'old', status: 'blocked', links: [], updated: 1,
-    reason: '这次评估未完成，已保留原设置。请检查可选模型和 Router，再重试。' },
-  { id: 'new', status: 'analyzing', links: [], updated: 2 }]
-  view.evaluationProgress = { id: 'new', batch: 2, batches: 3 }
+    reason: '这次评估未完成，已保留原设置。请检查可选模型和 Router，再重试。' }]
+  view.processing = ['new']
+  view.live = { threads: {}, router: { startedAt: Date.now(), step: 2, phase: 'tool', model: 'deepseek-v4.1-flash', reasoning: '', replyPreview: '',
+    steps: [{ id: 'a', kind: 'models', at: Date.now(), label: 'read_route_catalog', detail: '目录', state: 'done' },
+      { id: 'b', kind: 'tool', at: Date.now(), label: 'recommend_routes', state: 'running' }] } }
   await act(async () => { root.render(null) })
   await render()
   expect(container.querySelector('[data-entry-id="old"]')!.textContent).toContain(zh['pulse.route.legacyFailure'])
   expect(container.textContent).not.toContain('请检查可选模型')
-  expect(container.querySelector('[data-entry-id="new"]')!.textContent).toContain('第 2/3 批')
+  const item = container.querySelector('[data-entry-id="new"][data-system="true"][data-user="false"]')!
+  expect(item.textContent).toContain(zh['orbit.system'])
+  expect(item.textContent).toContain(zh['pulse.route.refresh'])
+  expect(item.querySelector(`.${css.userBubble}`)).toBeNull()
+  const response = container.querySelector('[data-streaming="true"]')!
+  expect(response.textContent).toContain(zh['orbit.recommendRoutes'])
+  await act(async () => { response.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click() })
+  expect(response.textContent).toContain(zh['orbit.readCatalog'])
+})
+
+it('lists system events as a separate always-on source and reopens failures without sending a message', async () => {
+  view.entries.push({ id: 'sys', at: 2, state: 'failed', evaluation: 'zh', source: 'system', triggerId: 'system',
+    systemEvent: 'evaluate_routes', text: '按职责调整', failure: '未提交有效推荐' })
+  await act(async () => { root.render(null) })
+  await render()
+  await change('textarea', '普通草稿')
+  await click(zh['pulse.watches'])
+  const row = container.querySelector('[data-trigger="system"]')!
+  expect(row.textContent).toContain(zh['orbit.always'])
+  expect(row.textContent).toContain(zh['orbit.system'])
+  await act(async () => { row.querySelector('button')!.click() })
+  expect(row.querySelectorAll('button')).toHaveLength(1)
+  expect(container.querySelectorAll('[data-event]')).toHaveLength(1)
+  expect(container.querySelector('[data-event="sys"]')!.textContent).toContain('未提交有效推荐')
+  await click(zh['pulse.route.editEvaluation'])
+  expect(input().value).toBe('按职责调整')
+  expect(commands).toEqual([])
+  await click(zh['pulse.route.trigger'])
+  expect(commands).toEqual([{ op: 'trigger_system', systemEvent: 'evaluate_routes', language: 'zh', id: expect.any(String), replaces: 'sys', text: '按职责调整' }])
+  expect(input().value).toBe('普通草稿')
+})
+
+it('renders day dividers, inline @mentions, and distinct router/worker/system message surfaces', async () => {
+  const now = Date.now()
+  const yesterday = now - 86_400_000
+  view = {
+    ...view,
+    threads: [
+      { id: 'th-w', project: 'p', route: { worker: 'codex', model: 'gpt-5.4' }, status: 'done', title: '修复样式', revision: 1, updated: now },
+    ],
+    entries: [
+      { id: 'u-old', at: yesterday, state: 'notice', source: 'user', text: '请让 @codex 检查 @ws:alpha 的样式' },
+      { id: 'r-empty', at: yesterday + 1000, state: 'notice', source: 'router', text: '', targets: ['th-w'] },
+      { id: 'r-now', at: now - 2000, state: 'notice', source: 'router', text: '已派发给 Codex 处理。' },
+      { id: 'w-now', at: now - 1000, state: 'notice', source: 'worker', thread: 'th-w', text: '样式已更新。' },
+      { id: 's-now', at: now, state: 'notice', source: 'system', triggerId: 'system', systemEvent: 'evaluate_routes', text: '路由已更新' },
+    ],
+  }
+  await act(async () => { root.render(null) })
+  await render()
+  const dividers = container.querySelectorAll(`.${css.dayDivider}`)
+  expect(dividers).toHaveLength(1)
+  const userBubble = container.querySelector('[data-entry-id="u-old"] .' + css.userBubble)!
+  expect(userBubble.textContent).toBe('请让 @codex 检查 @ws:alpha 的样式')
+  expect([...userBubble.querySelectorAll(`.${css.inlineMention}`)].map(n => n.textContent)).toEqual(['@codex', '@ws:alpha'])
+  expect(container.querySelector('[data-entry-id="r-empty"] .' + css.msgActions)).toBeNull()
+  expect(container.querySelector('[data-entry-id="r-now"][data-role="router"] .' + css.routerTurn)).not.toBeNull()
+  const workerRow = container.querySelector('[data-entry-id="w-now"][data-role="worker"]')!
+  expect(workerRow.querySelector(`.${css.workerCard}`)).not.toBeNull()
+  expect(workerRow.querySelector(`.${css.statusPill}`)!.textContent).toBe(zh['pulse.done'])
+  expect(container.querySelector('[data-entry-id="s-now"][data-role="system"] .' + css.systemCard)).not.toBeNull()
 })
