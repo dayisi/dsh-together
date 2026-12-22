@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
+import { sessionFormatCatalog as catalog } from '@deepseek-ai/dsh-session-format-catalog'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { DshTurnProjector } from '../src/projector.ts'
@@ -303,8 +304,13 @@ describe('Codex orchestrator children (rollout replay)', () => {
     const rows = child.snapshotEvents().map(event => event.type)
     expect(rows).toEqual([
       'turn/start', 'step/start', 'user/message', 'subagent/descriptor',
-      'user/message', 'tool/call', 'tool/result', 'assistant/message', 'step/end',
+      'user/message', 'assistant/message', 'tool/call', 'tool/result', 'assistant/message', 'step/end',
     ])
+    // The projected child must reopen as a valid v4 log: every tool/call
+    // matches the block its preceding assistant/message advertised.
+    const restore = catalog.createRestore(catalog.encodeCurrentHeader(child.header, 0), { recovery: 'strict', validation: 'current' })
+    for (const row of child.snapshotEvents()) restore.decodeRow(row)
+    expect(restore.finish().events).toHaveLength(child.snapshotEvents().length)
     const charter = child.snapshotEvents().filter(e => e.type === 'user/message').at(-1) as unknown as {
       data: { content: { text: string }[] }
     }
@@ -333,7 +339,12 @@ describe('Codex orchestrator children (rollout replay)', () => {
     await waitFor(() => child.snapshotEvents().some(event => event.type === 'tool/result'), 10_000)
     const call = child.snapshotEvents().find(event => event.type === 'tool/call') as unknown as { data: { name: string; arguments: string } }
     expect(call.data).toMatchObject({ name: 'bash', arguments: JSON.stringify({ command: 'ls' }) })
-    expect(child.snapshotEvents().some(event => event.type === 'assistant/message')).toBe(false)
+    const advertisement = child.snapshotEvents().find(event => event.type === 'assistant/message') as unknown as {
+      data: { message: { content: { type: string; id?: string; name?: string; arguments?: string }[] } }
+    }
+    expect(advertisement.data.message.content).toContainEqual({
+      type: 'tool-call', id: 'federated-side:call_rollout_1', name: 'bash', arguments: JSON.stringify({ command: 'ls' }),
+    })
     // Codex appends: the half-written line completes and the rest follows.
     await writeFile(file, `${lines.slice(0, 6).join('\n')}\n${lines.slice(6).join('\n')}\n`, 'utf8')
     await waitFor(() => child.snapshotEvents().some(event => event.type === 'assistant/message'), 10_000)
@@ -341,8 +352,41 @@ describe('Codex orchestrator children (rollout replay)', () => {
     await waitFor(() => child.snapshotEvents().at(-1)?.type === 'step/end', 10_000)
     expect(child.snapshotEvents().map(event => event.type)).toEqual([
       'turn/start', 'step/start', 'user/message', 'subagent/descriptor',
-      'user/message', 'tool/call', 'tool/result', 'assistant/message', 'step/end',
+      'user/message', 'assistant/message', 'tool/call', 'tool/result', 'assistant/message', 'step/end',
     ])
+  })
+
+  it('closes a call whose rollout ends without a result and keeps the log valid', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fh-codex-dangling-'))
+    const dayDir = join(root, '2026', '09', '23')
+    await mkdir(dayDir, { recursive: true })
+    // The thread records the call, then stops before its output arrives.
+    const lines = ROLLOUT.split('\n').slice(0, 5).join('\n')
+    await writeFile(join(dayDir, `rollout-2026-09-23T12-31-21-${THREAD}.jsonl`), `${lines}\n`, 'utf8')
+    let release: ((agent: Agent) => void) | undefined
+    const registry = { create: async () => ({ agent: await new Promise<Agent>((resolve) => { release = resolve }) }) }
+    const sink = new ExternalSubagentProjector(sidechainContext(registry), parentAgent(), { harness: 'codex', codexSessionsRoot: root })
+    sink.opened('codex-call-dangling', 'subagent_codex_activity', JSON.stringify({
+      kind: 'started', agentPath: '/root/list_dirs', agentThreadId: THREAD,
+    }))
+    const child = releaseChildStatic(release)
+    sink.dispose()
+    await waitFor(() => child.snapshotEvents().at(-1)?.type === 'step/end')
+    const rows = child.snapshotEvents()
+    expect(rows.map(event => event.type)).toEqual([
+      'turn/start', 'step/start', 'user/message', 'subagent/descriptor',
+      'user/message', 'assistant/message', 'tool/call', 'tool/result', 'step/end',
+    ])
+    const result = rows.find(event => event.type === 'tool/result') as unknown as {
+      data: { message: { toolCallId: string; isError: boolean; content: { text: string }[] } }
+    }
+    expect(result.data.message).toMatchObject({
+      toolCallId: 'federated-side:call_rollout_1', isError: true,
+      content: [{ type: 'text', text: 'Codex did not report a tool result.' }],
+    })
+    const restore = catalog.createRestore(catalog.encodeCurrentHeader(child.header, 0), { recovery: 'strict', validation: 'current' })
+    for (const row of rows) restore.decodeRow(row)
+    expect(restore.finish().events).toHaveLength(rows.length)
   })
 
   it('marks a child whose rollout thread the store does not have', async () => {
