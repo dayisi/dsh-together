@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { rankByName } from '@deepseek-ai/dsh-client-ui-primitives'
+import { rankByName } from './rank-by-name.ts'
 import type { HarnessId, HarnessSkill } from '../contracts.ts'
 import { EXTERNAL_HARNESS_IDS, isAcpHarness } from '../harness-ids.ts'
 import type { FederatedHarnessProjection } from '../projection.ts'
