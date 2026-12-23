@@ -9,6 +9,7 @@ import {
   findExtension,
   inspectLocal,
   inspectPublished,
+  isExperimentalExtension,
   publishedPackageName,
   type Extension,
   type ExtensionActions,
@@ -35,6 +36,13 @@ const NOOP_SUBSCRIBE = () => () => {}
 const EMPTY_SNAPSHOT = () => EMPTY_EXTENSION_SETTINGS_SNAPSHOT
 
 function ExtensionIcon({ kind }: { kind: Extension | 'custom' }) {
+  if (kind === 'dsh-orbit') {
+    return <span className={css.icon}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="2.7" fill="currentColor" stroke="none" />
+      <ellipse cx="12" cy="12" rx="9" ry="4.4" transform="rotate(-26 12 12)" />
+      <circle cx="19.3" cy="8.4" r="1.75" fill="currentColor" stroke="none" />
+    </svg></span>
+  }
   if (kind === 'dsh-side-chat') {
     return <span className={css.icon}><svg width="22" height="22" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M12.5 1.75H3.4A1.9 1.9 0 0 0 1.5 3.65v7.7a1.9 1.9 0 0 0 1.9 1.9H5M5 2v11" />
@@ -67,6 +75,7 @@ function ExtensionIcon({ kind }: { kind: Extension | 'custom' }) {
 }
 
 function curatedTitle(name: Extension, t: PropsLocale<'federatedHarness'>['t']): string {
+  if (name === 'dsh-orbit') return t('extensions.orbit')
   if (name === 'dsh-side-chat') return t('extensions.side')
   if (name === 'dsh-smart-titles') return t('extensions.smartTitles')
   if (name === 'dsh-intelligent-ui') return t('extensions.intelligentUi')
@@ -75,6 +84,7 @@ function curatedTitle(name: Extension, t: PropsLocale<'federatedHarness'>['t']):
 
 export interface ExtensionsPanelProps extends PropsLocale<'federatedHarness'>, ExtensionActions {
   readonly closeSettings?: () => void
+  readonly expEnabled?: boolean
 }
 
 /** Only probe active interfaces while the tab is visible. */
@@ -86,6 +96,7 @@ export function ExtensionsPanel({
   extensionSettings,
   renderExtensionSettings,
   closeSettings,
+  expEnabled = false,
 }: ExtensionsPanelProps) {
   const [profile, setProfile] = useState<Profile>()
   const [problem, setProblem] = useState<string>()
@@ -108,8 +119,26 @@ export function ExtensionsPanel({
   )
 
   useEffect(() => {
+    if (!expEnabled) {
+      setActiveIntro(current => (current && isExperimentalExtension(current) ? undefined : current))
+      setActiveSettings(current => (current?.extension && isExperimentalExtension(current.extension) ? undefined : current))
+    }
+  }, [expEnabled])
+
+  useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
+    if (expEnabled) {
+      void (async () => {
+        let connected = false
+        try {
+          const response = await fetch('/api/dsh-orbit/status', { cache: 'no-store', signal })
+          const data = response.ok ? await response.json() : undefined
+          connected = data?.ok === true && data?.apiVersion === 1
+        } catch (error) { /* An absent Orbit plugin has no status endpoint. */ }
+        if (!signal.aborted) setReady(old => ({ ...old, 'dsh-orbit': connected }))
+      })()
+    }
     void (async () => {
       let connected = false
       try {
@@ -146,7 +175,7 @@ export function ExtensionsPanel({
       }
     })()
     return () => controller.abort()
-  }, [loadExtensions, revision, t])
+  }, [loadExtensions, revision, t, expEnabled])
 
   // If a currently open extension settings entry unmounts, return to the list.
   const openTogetherEntry = activeSettings && renderExtensionSettings
@@ -212,12 +241,21 @@ export function ExtensionsPanel({
 
   const locked = busy !== undefined
   const claimedKeys = new Set<string>()
-  const curatedRows = extensions.map(name => {
+  const visibleExtensions = expEnabled
+    ? extensions
+    : extensions.filter(name => !isExperimentalExtension(name))
+  for (const name of extensions) {
+    const bundle = profile && findExtension(profile.bundles, name)
+    const publishedName = publishedPackageName(name)
+    for (const candidate of [name, bundle?.name, publishedName]) {
+      if (candidate) claimedKeys.add(candidate)
+    }
+  }
+  const curatedRows = visibleExtensions.map(name => {
     const bundle = profile && findExtension(profile.bundles, name)
     const publishedName = publishedPackageName(name)
     const keyCandidates = [name, bundle?.name, publishedName].filter((v): v is string => Boolean(v))
     const togetherEntryKey = keyCandidates.find(key => settingsSnapshot.togetherEntries.has(key))
-    for (const candidate of keyCandidates) claimedKeys.add(candidate)
     const hasOfficialConfig = keyCandidates.some(key => settingsSnapshot.officialBundleConfigs.has(key))
     const liveReady = ready[name] === true || togetherEntryKey !== undefined
     return { name, bundle, togetherEntryKey, hasOfficialConfig, liveReady }
@@ -350,7 +388,12 @@ export function ExtensionsPanel({
           title={[bundle?.name ?? name, bundle?.version, bundle?.source].filter(Boolean).join(' · ')}
           onClick={() => { if (!disabled) { setNotice(undefined); setActiveIntro(name) } }}
         >
-          <div className={css.title}>{title}</div>
+          <div className={css.title}>
+            <span>{title}</span>
+            {isExperimentalExtension(name) && (
+              <span className={rows.experimentTag}>{t('settings.experiments.tag')}</span>
+            )}
+          </div>
           <div className={css.detail} title={detail}>{detail}</div>
         </div>
         <div className={css.controls}>

@@ -317,10 +317,84 @@ function goalPlusLoopSvg(locale: IntroLocale): string {
 </svg>`
 }
 
+function orbitDispatchSvg(locale: IntroLocale): string {
+  const isZh = locale === 'zh'
+  const title = isZh ? 'Orbit 调度台 · 多 Agent 并行推进与独立验收' : 'Orbit Dispatch · Parallel Multi-Agent Routing & Review'
+  const routerTitle = isZh ? 'Router · 智能路由调度器' : 'Router · Strategy & Duty Dispatcher'
+  const routerSub = isZh ? '策略：均衡 · 按职责选模型' : 'Balanced · Duty-based ranking'
+  const w1 = isZh ? '代码实现 · Codex' : 'Code · Codex'
+  const w1State = isZh ? '运行中' : 'Running'
+  const w2 = isZh ? '方案调研 · Claude Code' : 'Research · Claude Code'
+  const w2State = isZh ? '独立复核中' : 'Verifying'
+  const w3 = isZh ? '文档撰写 · DSH' : 'Writing · DSH'
+  const w3State = isZh ? '已验收' : 'Completed'
+  const trig = isZh ? '定时任务 / 条件规则 / 只读邮箱触发器' : 'Schedules / Condition rules / Read-only mail triggers'
+
+  return `<svg viewBox="0 0 640 284" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${title}">
+  <defs>
+    <linearGradient id="orb-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="632" height="276" rx="16" fill="${SURFACE_OUTER}" stroke="${BORDER_2}" stroke-width="1.2"/>
+  <text x="26" y="34" fill="${TEXT_1}" font-size="12.5" font-weight="600" font-family="system-ui, sans-serif">${title}</text>
+
+  <rect x="26" y="54" width="224" height="150" rx="13" fill="${SURFACE_CARD}" stroke="url(#orb-accent)" stroke-width="1.4"/>
+  <circle cx="52" cy="84" r="14" fill="rgba(99, 102, 241, 0.14)"/>
+  <circle cx="52" cy="84" r="3" fill="#6366F1"/>
+  <ellipse cx="52" cy="84" rx="10" ry="4.8" transform="rotate(-26 52 84)" fill="none" stroke="#6366F1" stroke-width="1.5"/>
+  <text x="76" y="81" fill="${TEXT_1}" font-size="11.5" font-weight="600" font-family="system-ui, sans-serif">${routerTitle}</text>
+  <text x="76" y="97" fill="${TEXT_3}" font-size="10" font-family="system-ui, sans-serif">${routerSub}</text>
+
+  <rect x="40" y="114" width="196" height="32" rx="8" fill="${SURFACE_SUB}" stroke="${BORDER_1}"/>
+  <text x="52" y="134" fill="${TEXT_2}" font-size="10.5" font-family="system-ui, sans-serif">@codex / @claude / @dsh</text>
+
+  <rect x="40" y="156" width="196" height="34" rx="8" fill="rgba(14, 165, 233, 0.1)" stroke="rgba(14, 165, 233, 0.35)"/>
+  <text x="52" y="177" fill="#0284C7" font-size="10" font-weight="600" font-family="system-ui, sans-serif">togetherHost + togetherClient v1</text>
+
+  <path d="M254 92h44" stroke="#6366F1" stroke-width="1.8"/>
+  <polygon points="300,92 292,87 292,97" fill="#6366F1"/>
+  <path d="M254 134h44" stroke="#0EA5E9" stroke-width="1.8"/>
+  <polygon points="300,134 292,129 292,139" fill="#0EA5E9"/>
+  <path d="M254 176h44" stroke="#10B981" stroke-width="1.8"/>
+  <polygon points="300,176 292,171 292,181" fill="#10B981"/>
+
+  <rect x="304" y="64" width="308" height="44" rx="10" fill="${SURFACE_CARD}" stroke="rgba(99, 102, 241, 0.45)" stroke-width="1.1"/>
+  <text x="320" y="90" fill="${TEXT_1}" font-size="11.5" font-weight="600" font-family="system-ui, sans-serif">${w1}</text>
+  <rect x="524" y="75" width="76" height="22" rx="11" fill="rgba(99, 102, 241, 0.14)"/>
+  <text x="562" y="89.5" text-anchor="middle" fill="#6366F1" font-size="10" font-weight="600" font-family="system-ui, sans-serif">● ${w1State}</text>
+
+  <rect x="304" y="114" width="308" height="44" rx="10" fill="${SURFACE_CARD}" stroke="rgba(14, 165, 233, 0.45)" stroke-width="1.1"/>
+  <text x="320" y="140" fill="${TEXT_1}" font-size="11.5" font-weight="600" font-family="system-ui, sans-serif">${w2}</text>
+  <rect x="514" y="125" width="86" height="22" rx="11" fill="rgba(14, 165, 233, 0.14)"/>
+  <text x="557" y="139.5" text-anchor="middle" fill="#0284C7" font-size="10" font-weight="600" font-family="system-ui, sans-serif">◎ ${w2State}</text>
+
+  <rect x="304" y="164" width="308" height="44" rx="10" fill="${SURFACE_CARD}" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.1"/>
+  <text x="320" y="190" fill="${TEXT_1}" font-size="11.5" font-weight="600" font-family="system-ui, sans-serif">${w3}</text>
+  <rect x="524" y="175" width="76" height="22" rx="11" fill="rgba(16, 185, 129, 0.14)"/>
+  <text x="562" y="189.5" text-anchor="middle" fill="#059669" font-size="10" font-weight="600" font-family="system-ui, sans-serif">✓ ${w3State}</text>
+
+  <rect x="26" y="222" width="586" height="40" rx="11" fill="${SURFACE_CARD}" stroke="${BORDER_1}"/>
+  <text x="319" y="246" text-anchor="middle" fill="${TEXT_2}" font-size="11" font-family="system-ui, sans-serif">⏱ ${trig}</text>
+</svg>`
+}
+
 /** Return localized showcase illustrations for one curated extension. */
 export function extensionIllustrations(name: Extension, locale: IntroLocale): readonly ExtensionIllustration[] {
   const isZh = locale === 'zh'
   switch (name) {
+    case 'dsh-orbit':
+      return [
+        {
+          id: 'dispatch',
+          label: isZh ? '多 Agent 调度台' : 'Dispatch Console',
+          caption: isZh
+            ? 'Router 按职责与策略并行派发任务给 DSH 与外部 Harness，自动跟踪进度、独立复核验收并响应定时/条件/邮箱触发器。'
+            : 'The Router dispatches tasks across DSH and external Harnesses by duty and strategy, streams live progress, verifies outputs, and reacts to schedules, rules, or mail triggers.',
+          svg: orbitDispatchSvg(locale),
+        },
+      ]
     case 'dsh-intelligent-ui':
       return intelligentUiExamples(locale)
     case 'dsh-side-chat':

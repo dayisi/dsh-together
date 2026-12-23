@@ -24,8 +24,14 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-permission-presets/client'
 import { HarnessBadge } from './HarnessBadge.tsx'
 import type { HarnessQuotaLoader } from './HarnessQuota.tsx'
-import { OrbitCatalog } from './PulseModelPicker.tsx'
-import { HarnessSelector, type PickerCatalog } from './HarnessSelector.tsx'
+import { HarnessSelector } from './HarnessSelector.tsx'
+import { createTogetherClientApi } from './together-client-api.tsx'
+export type {
+  TogetherClientApi,
+  TogetherClientModelMarkProps,
+  TogetherClientModelPickerProps,
+  TogetherClientPickerProvider,
+} from './together-client-api.tsx'
 import { createModelMenuOptionsHost } from './ModelMenuOptions.tsx'
 import { createNativeCatalogEvents, watchCatalogChanges } from './model-catalog-events.ts'
 import { isExternalHarness } from '../harness-ids.ts'
@@ -40,9 +46,6 @@ import { MEMBER_ACTIVITY_NODE, memberActivityDefinition, memberRouteDefinition }
 import { toolviewLookup, type OfficialToolCards, type ToolCardChatProps } from './OfficialToolCard.tsx'
 import type { MemberActivitySnapshot } from '../team-activity.ts'
 import { createElement } from 'react'
-import { watchOrbit } from './watchOrbit.ts'
-import { createPulseWorkspace, OrbitMark, PulsePanel } from './PulsePanel.tsx'
-import { createPulseGenuiBridge } from './pulse-genui.tsx'
 import { NotesPanel } from './NotesPanel.tsx'
 import { bindSessionCwd, type SessionCwdSource } from './sessionCwd.ts'
 import { AUTO_APPROVE_PRESET } from './AutoApproveGlyph.tsx'
@@ -120,30 +123,6 @@ function mountedModels(ctx: ClientContext): RemoteModelsHandle | undefined {
   const reflect = (ctx as unknown as { reflect?: { get(path: string): unknown } }).reflect
   const handle = reflect?.get(`remote.${REMOTE_NAMESPACE}`)
   return typeof handle === 'object' && handle !== null ? handle as RemoteModelsHandle : undefined
-}
-
-function installOrbit(ctx: ClientContext, catalog: PickerCatalog): void {
-  // Both the stock sidebar and the compact rail use this id to select the main view.
-  const pulseId = 'dsh-federated-harness:pulse'
-  const pulse = createPulseWorkspace()
-  const translate = ctx.locale.bind(NS)
-  const services: {
-    get(name: string): unknown
-    provide?(name: string, value: unknown): void
-    reflect?: { provide?(name: string, value: unknown): void }
-  } = ctx
-  const genuiBridge = createPulseGenuiBridge()
-  if (!services.get('genuiSidechat')) {
-    if (typeof services.provide === 'function') services.provide('genuiSidechat', genuiBridge.service)
-    else if (typeof services.reflect?.provide === 'function') services.reflect.provide('genuiSidechat', genuiBridge.service)
-  }
-  const open = (id: string) => (services.get('uiWorkspace') as { openSession(id: string): void }).openSession(id)
-  ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-    name: 'main', key: pulseId, locale: NS,
-  }, () => <OrbitCatalog.Provider value={catalog}><PulsePanel t={translate} workspace={pulse} open={open} genui={genuiBridge} /></OrbitCatalog.Provider>)), 'Together Orbit: main view')
-  ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-    name: 'sidebar.panellist', id: pulseId, order: 1, label: () => translate('pulse.title'), locale: NS,
-  }, OrbitMark)), 'Together Orbit: left navigation')
 }
 
 export function apply(ctx: ClientContext): void {
@@ -387,10 +366,20 @@ export function apply(ctx: ClientContext): void {
       <InstructionTraceRows sessionId={sessionId} turn={node.data.turn} live={node.data.live} load={load} t={t} />
     )))
   })
-  watchOrbit(ctx, scope => installOrbit(scope, {
-    loadModels, loadQuota, peekModels: key => modelCache.get(key), subscribeNativeCatalog: nativeCatalogEvents.subscribe,
+  // Expose shared picker and composite model marks to companion extensions (e.g. @harness-together/orbit).
+  const togetherClient = createTogetherClientApi({
+    loadModels,
+    loadQuota,
+    peekModels: key => modelCache.get(key),
+    subscribeNativeCatalog: nativeCatalogEvents.subscribe,
     refreshDshModels: async () => (await fetchDshModelCatalog(ctx)).groups,
-  }))
+  }, ctx.locale.bind(NS))
+  const clientServices = ctx as unknown as {
+    provide?(name: string, value: unknown): void
+    reflect?: { provide?(name: string, value: unknown): void }
+  }
+  if (typeof clientServices.provide === 'function') clientServices.provide('togetherClient', togetherClient)
+  else if (typeof clientServices.reflect?.provide === 'function') clientServices.reflect.provide('togetherClient', togetherClient)
 
   // ---- Sidebar notes panel (session + project scopes) ----
   // Two-stage registration: the tab type goes into sidebarRightTabs first

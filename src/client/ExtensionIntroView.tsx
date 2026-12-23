@@ -3,10 +3,11 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { getExtensionIntro, type RichBlock } from './extension-intro.ts'
 import type { IntroLocale } from './extension-illustrations.ts'
-import type { Extension } from './extension-manager.ts'
+import { isExperimentalExtension, type Extension } from './extension-manager.ts'
 import { IntelligentUiExample } from './IntelligentUiExample.tsx'
 import { uiExamples } from './locales.ts'
 import css from './ExtensionIntroView.module.css'
+import rows from './SettingsRows.module.css'
 
 const INLINE_TOKEN_RE = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/gu
 
@@ -156,6 +157,9 @@ export function ExtensionIntroView({
           <div className={css.heroMeta}>
             <div className={css.heroTitleRow}>
               <span className={css.heroTitle}>{title}</span>
+              {isExperimentalExtension(extension) && (
+                <span className={rows.experimentTag}>{t('settings.experiments.tag')}</span>
+              )}
               <span className={css.pkgTag}>{packageLabel}</span>
             </div>
             <div className={css.tagline}>{doc.tagline}</div>

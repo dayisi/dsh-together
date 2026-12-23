@@ -1,0 +1,237 @@
+/**
+ * Public Cordis Host service exposed by `dsh-harness-together` for companion extensions
+ * (such as `@harness-together/orbit`) that build multi-harness orchestration on top of Together.
+ * @module dsh-together/together-host-api
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { HarnessCatalog } from './catalog.ts'
+import type { HarnessId, HarnessModelInfo } from './contracts.ts'
+import { HARNESS_IDS, isExternalHarness, isRouterHarness } from './harness-ids.ts'
+import { runIsolatedTurn, type IsolatedTurnRequest } from './isolated-session.ts'
+import type { createModelInsightStore } from './model-insight-store.ts'
+import {
+  blendedPrice,
+  compareModelCosts,
+  indexModelInsights,
+  matchModelInsight,
+  MODEL_INSIGHT_METRICS,
+  rankModelScores,
+  type ModelInsight,
+  type ModelInsightMetric,
+  type ModelInsights,
+} from './model-insights.ts'
+import type { NativeQuota } from './native-quota.ts'
+import type { NativeQuotaStore } from './native-quota-store.ts'
+import { projectNotesFile } from './notes-paths.ts'
+import { readRemoteBridgeSettings } from './remote-bridge.ts'
+import type { FederatedHarnessRuntime } from './runtime.ts'
+import { harnessAvailable, modelAvailable } from './selection-availability.ts'
+import { selectMemberModel } from './team-official.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    togetherHost: TogetherHostApi
+  }
+}
+
+/** Cached or static model metadata for one external Harness provider. */
+export interface TogetherExternalModelCatalog {
+  readonly defaultModel?: string
+  readonly name?: string
+  readonly models: readonly HarnessModelInfo[]
+}
+
+/** Read-only model benchmark and pricing insights helpers backed by Together's store. */
+export interface TogetherHostInsightsApi {
+  readonly metrics: typeof MODEL_INSIGHT_METRICS
+  get(): Promise<ModelInsights>
+  index(snapshot: ModelInsights): ReadonlyMap<string, ModelInsight>
+  match(
+    index: ReadonlyMap<string, ModelInsight>,
+    query: { readonly id: string; readonly resolvedModel?: string },
+  ): ModelInsight | undefined
+  blendedPrice(price: { readonly input: number; readonly output: number } | undefined): number | undefined
+  compareCosts(
+    snapshot: ModelInsights,
+    target: ModelInsight,
+    scope: { readonly picker: readonly ModelInsight[]; readonly supported: readonly ModelInsight[]; readonly limit: number },
+  ): ReturnType<typeof compareModelCosts>
+  rankScores(
+    snapshot: ModelInsights,
+    target: ModelInsight,
+    scope: { readonly picker: readonly ModelInsight[]; readonly supported: readonly ModelInsight[]; readonly limit: number },
+    metric: ModelInsightMetric,
+  ): ReturnType<typeof rankModelScores>
+}
+
+/** Parameters to configure a worker session without altering global user chat defaults. */
+export interface TogetherWorkerSelectionOptions {
+  readonly harness: HarnessId
+  readonly provider?: string
+  readonly model?: string
+  readonly effort?: string
+  readonly plan?: boolean
+}
+
+/** Current Harness/model/effort/mode selection of a DSH session. */
+export interface TogetherSessionSelection {
+  readonly harness: HarnessId
+  readonly model?: string
+  readonly effort?: string
+  readonly mode?: string
+}
+
+/** Host capability facade provided by `dsh-harness-together` to companion extensions. */
+export interface TogetherHostApi {
+  readonly apiVersion: 1
+  /** Shared Together state root (e.g. `~/.dsh/federated-harness`). */
+  readonly dataRoot: string
+  /** Resolve the shared project notes file path for a workspace root. */
+  projectNotesFile(cwd: string): string
+  /** All Harness identifiers supported by Together (`dsh` + external Harnesses). */
+  readonly harnessIds: readonly HarnessId[]
+  /** Harness identifiers that support isolated tool-only turns (`dsh`, `codex`, `claude`, `zcode`). */
+  readonly routerHarnessIds: readonly HarnessId[]
+  /** Discover locally installed external Harnesses. */
+  listLocalHarnesses(): Promise<readonly HarnessId[]>
+  /** Check whether a Harness is enabled and locally available. */
+  isHarnessAvailable(harness: HarnessId, detected?: readonly HarnessId[]): boolean
+  /** Check whether a model id is enabled for a Harness. */
+  isModelAvailable(harness: HarnessId, modelId: string): boolean
+  /** Inspect cached or static models registered for an external Harness. */
+  getExternalModels(harness: HarnessId): TogetherExternalModelCatalog | undefined
+  /** Restore a persisted external Harness catalog snapshot from disk if available. */
+  restoreExternalCatalog(harness: HarnessId): Promise<void>
+  /** Subscribe to external Harness catalog updates. */
+  onExternalCatalogChanged(listener: () => void): () => void
+  /** Load persisted native quota metadata for an external Harness. */
+  loadQuota(harness: HarnessId): Promise<NativeQuota | undefined>
+  /** Model benchmark and pricing insights store with ranking helpers. */
+  readonly insights: TogetherHostInsightsApi
+  /** Select Harness/model/mode/effort on a worker session without mutating global chat defaults. */
+  selectWorkerSession(agent: Agent, options: TogetherWorkerSelectionOptions): Promise<void>
+  /** Inspect the current Harness selection on an existing session. */
+  getSessionSelection(agent: Agent): Promise<TogetherSessionSelection>
+  /** Suppress global per-model effort persistence while a worker turn runs. */
+  withEphemeralEffort<T>(session: Agent['session'], run: () => Promise<T>): Promise<T>
+  /** Execute an isolated, ephemeral tool-only turn on a router-capable Harness. */
+  runIsolatedTurn(cwd: string, request: IsolatedTurnRequest): Promise<string>
+}
+
+export interface CreateTogetherHostApiDeps {
+  readonly ctx: Context
+  readonly runtime: FederatedHarnessRuntime
+  readonly catalog: HarnessCatalog
+  readonly localHarnesses: () => Promise<readonly HarnessId[]>
+  readonly dataRoot: string
+  readonly quotaStore?: NativeQuotaStore
+  readonly modelInsights: ReturnType<typeof createModelInsightStore>
+  /** Subscribe to settings changes that alter Harness/model availability or runtime paths. */
+  readonly onSettingsChanged?: (listener: () => void) => () => void
+}
+
+const ROUTER_HARNESS_IDS: readonly HarnessId[] = HARNESS_IDS.filter(isRouterHarness)
+
+/**
+ * Create the Host capability facade exposed as the Cordis `togetherHost` service.
+ * @param deps - Internal Together runtime instances owned by the Host plugin.
+ * @returns Frozen `TogetherHostApi` facade.
+ */
+export function createTogetherHostApi(deps: CreateTogetherHostApiDeps): TogetherHostApi {
+  const { ctx, runtime, catalog, localHarnesses, dataRoot, quotaStore, modelInsights, onSettingsChanged } = deps
+
+  const insights: TogetherHostInsightsApi = Object.freeze({
+    metrics: MODEL_INSIGHT_METRICS,
+    get: () => modelInsights.get(),
+    index: indexModelInsights,
+    match: matchModelInsight,
+    blendedPrice,
+    compareCosts: compareModelCosts,
+    rankScores: rankModelScores,
+  })
+
+  return Object.freeze({
+    apiVersion: 1 as const,
+    dataRoot,
+    projectNotesFile: (cwd: string) => projectNotesFile(dataRoot, cwd),
+    harnessIds: HARNESS_IDS,
+    routerHarnessIds: ROUTER_HARNESS_IDS,
+    listLocalHarnesses: () => localHarnesses(),
+    isHarnessAvailable: (harness: HarnessId, detected?: readonly HarnessId[]) => {
+      const settings = detected === undefined
+        ? readRemoteBridgeSettings()
+        : { ...readRemoteBridgeSettings(), detectedHarnesses: detected }
+      return harnessAvailable(settings, harness)
+    },
+    isModelAvailable: (harness: HarnessId, modelId: string) =>
+      modelAvailable(readRemoteBridgeSettings(), harness, modelId),
+    getExternalModels: (harness: HarnessId): TogetherExternalModelCatalog | undefined => {
+      if (!isExternalHarness(harness)) return undefined
+      const info = runtime.provider(harness)?.info
+      if (!info) return undefined
+      const models = catalog.peek(harness)?.models ?? info.models
+      return {
+        ...(info.defaultModel !== undefined ? { defaultModel: info.defaultModel } : {}),
+        ...(info.name !== undefined ? { name: info.name } : {}),
+        models,
+      }
+    },
+    restoreExternalCatalog: async (harness: HarnessId) => {
+      if (!isExternalHarness(harness)) return
+      await catalog.restoreCached(harness).catch(() => undefined)
+    },
+    onExternalCatalogChanged: (listener: () => void) => {
+      const offCatalog = catalog.onChange(listener)
+      const offSettings = onSettingsChanged?.(listener)
+      return () => { offCatalog(); offSettings?.() }
+    },
+    loadQuota: async (harness: HarnessId) => {
+      if (!quotaStore || !isExternalHarness(harness)) return undefined
+      return quotaStore.slot(harness).load().catch(() => undefined)
+    },
+    insights,
+    selectWorkerSession: async (agent: Agent, options: TogetherWorkerSelectionOptions) => {
+      const mode = options.plan ? 'plan' : 'default'
+      if (options.harness === 'dsh') {
+        if (!options.model || !options.provider) throw new Error('Missing native selection')
+        // The public controller's selectModel also saves a global new-chat default.
+        selectMemberModel(agent, {
+          provider: options.provider,
+          model: options.model,
+          ...(options.effort ? { reasoningEffort: ReasoningEffortId(options.effort) } : {}),
+        })
+      }
+      const external = options.harness !== 'dsh'
+      const selected = await runtime.select(
+        agent,
+        options.harness,
+        mode,
+        options.model,
+        options.model === undefined,
+        external ? options.effort : undefined,
+        external && !options.effort,
+      )
+      if (external && options.effort && selected.selected.effort !== options.effort) {
+        throw new Error('Worker effort unavailable')
+      }
+      if (options.plan && selected.selected.mode !== 'plan') {
+        throw new Error('Planning mode unavailable')
+      }
+    },
+    getSessionSelection: async (agent: Agent) => {
+      const selected = await runtime.sessionSelection(agent)
+      return {
+        harness: selected.harness,
+        ...(selected.model !== undefined ? { model: selected.model } : {}),
+        ...(selected.effort !== undefined ? { effort: selected.effort } : {}),
+        ...(selected.mode !== undefined ? { mode: selected.mode } : {}),
+      }
+    },
+    withEphemeralEffort: <T>(session: Agent['session'], run: () => Promise<T>) =>
+      runtime.withEphemeralEffort(session, run),
+    runIsolatedTurn: (cwd: string, request: IsolatedTurnRequest) =>
+      runIsolatedTurn(ctx, runtime, cwd, request),
+  })
+}

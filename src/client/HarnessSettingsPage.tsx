@@ -6,6 +6,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalSto
 import { IconSlidersTwoOutlineRegular, SegmentedTabs, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SegmentedTab } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { experiments } from '../experiments.ts'
 import type { HarnessQuotaLoader } from './HarnessQuota.tsx'
 import { ExperimentalSettings } from './ExperimentalSettings.tsx'
 import { HarnessAppearancePanel } from './HarnessAppearancePanel.tsx'
@@ -296,6 +297,7 @@ export function HarnessSettingsPage({
             id={`${id}-extensions-panel`} aria-labelledby={`${id}-extensions-tab`}>
             <ExtensionsPanel
               t={t}
+              expEnabled={experiments(model.settings).expEnabled}
               {...(loadExtensions && { loadExtensions })}
               {...(openPluginsWithClose && { openPlugins: openPluginsWithClose })}
               {...(openPluginBundleWithClose && { openPluginBundle: openPluginBundleWithClose })}

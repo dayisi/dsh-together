@@ -3,7 +3,7 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ExtensionsPanel } from '../src/client/ExtensionsPanel.tsx'
-import { extensions } from '../src/client/extension-manager.ts'
+import { extensions, isExperimentalExtension } from '../src/client/extension-manager.ts'
 import { en, zh } from '../src/client/locales.ts'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
@@ -47,10 +47,11 @@ async function click(el: Element) {
   })
 }
 
-function overviewButtons(label: string) {
+function overviewButtons(label: string, expEnabled = false) {
+  const expected = expEnabled ? extensions : extensions.filter(name => !isExperimentalExtension(name))
   const buttons = [...container.querySelectorAll('button')].filter(button => button.textContent === label)
-  expect(buttons).toHaveLength(extensions.length)
-  return new Map(extensions.map(name => {
+  expect(buttons).toHaveLength(expected.length)
+  return new Map(expected.map(name => {
     const row = container.querySelector(`[title="${name}"], [title^="${name} · "]`)?.parentElement
     const matches = buttons.filter(button => row?.contains(button))
     expect(matches, name).toHaveLength(1)
@@ -166,5 +167,65 @@ describe('ExtensionsPanel curated list and rich-text introductions', () => {
     expect(intro).not.toBeNull()
     expect(intro?.textContent).toContain('Key settings')
     expect(intro?.querySelector('svg[role="img"]')).not.toBeNull()
+  })
+
+  it('gates Orbit behind expEnabled, skips probing when off, and displays an experimental tag when on', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/dsh-orbit/status') {
+        return new Response(JSON.stringify({ ok: true, apiVersion: 1, name: '@harness-together/orbit' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const manager = { listBundles: async () => ({ ok: true as const, value: [] }) }
+    const loadExtensions = async () => ({ manager, bundles: [] })
+
+    await act(async () => {
+      root.render(createElement(ExtensionsPanel, {
+        t: makeT(zh) as never,
+        loadExtensions,
+        expEnabled: false,
+      }))
+    })
+    await act(async () => { await Promise.resolve() })
+
+    expect(container.textContent).not.toContain('Orbit 调度台')
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/dsh-orbit/status')).toBe(false)
+
+    await act(async () => {
+      root.render(createElement(ExtensionsPanel, {
+        t: makeT(zh) as never,
+        loadExtensions,
+        expEnabled: true,
+      }))
+    })
+    await act(async () => { await Promise.resolve() })
+
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/dsh-orbit/status')).toBe(true)
+    const orbitRow = container.querySelector('[title="dsh-orbit"], [title^="dsh-orbit · "]')
+    expect(orbitRow).not.toBeNull()
+    expect(orbitRow?.textContent).toContain('Orbit 调度台')
+    expect(orbitRow?.textContent).toContain(zh['settings.experiments.tag'])
+
+    // Open Orbit intro and confirm the experimental tag appears in the intro header too
+    await click(overviewButtons('介绍', true).get('dsh-orbit')!)
+    const intro = container.querySelector<HTMLElement>('[data-extension-intro="dsh-orbit"]')
+    expect(intro).not.toBeNull()
+    expect(intro?.textContent).toContain(zh['settings.experiments.tag'])
+
+    // Turning expEnabled back off closes Orbit intro and hides Orbit
+    await act(async () => {
+      root.render(createElement(ExtensionsPanel, {
+        t: makeT(zh) as never,
+        loadExtensions,
+        expEnabled: false,
+      }))
+    })
+    expect(container.querySelector('[data-extension-intro="dsh-orbit"]')).toBeNull()
+    expect(container.textContent).not.toContain('Orbit 调度台')
   })
 })

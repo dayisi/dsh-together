@@ -221,9 +221,6 @@
     "vite-tsconfig-paths": "^6.1.1",
     "vitest": "^4.1.8",
     "@deepseek-ai/dsh-tool-todo": "link:../../packages/todo/tool-todo",
-    "croner": "11.2.0",
-    "imapflow": "2.15.1",
-    "jsep": "1.6.0",
     "@deepseek-ai/dsh-credentials": "link:../../packages/credentials/credentials"
   }
 }

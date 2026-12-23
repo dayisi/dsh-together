@@ -1,7 +1,4 @@
 import { editsExperiments, experiments } from './experiments.ts'
-import { bindMailbox } from './pulse/trigger-schema.ts'
-import { PULSE_PATH, PULSE_STREAM_PATH, recall, routing, taskArchive, outputPage, command as pulseCommand } from './pulse/protocol.ts'
-import type { PulseEngine } from './pulse/engine.ts'
 import { SIDE_TOOL, sideToolEnabled } from './side-chat.ts'
 import { CLI_INSTALL_ROUTE, isCliHarness, type CliHarnessId, type CliInstallResult } from './cli-install-contract.ts'
 import type { CliInstaller } from './cli-install.ts'
@@ -146,8 +143,7 @@ export interface ControlRouteHost {
 }
 
 interface ControlRouteOptions {
-  readonly pulse?: () => PulseEngine | undefined
-  readonly setOrbitEnabled?: (enabled: boolean) => Promise<void>
+  readonly onCatalogSettingsChanged?: () => void
   readonly federatedRoot?: string
   readonly localHarnesses?: () => Promise<readonly HarnessId[]>
   /** Present only when Claude is configurable. Recheck availability without executing the selected file. */
@@ -360,120 +356,11 @@ export function registerControlRoutes(
     ctx.logger.debug('federated-harness: no web server; the auto-approve settings panel stays hidden')
     return []
   }
-  let experimentRevision = 0
   const withDetection = async (settings: RemoteBridgeSettings): Promise<RemoteBridgeSettings> => {
     const detectedHarnesses = await options?.localHarnesses?.()
     return detectedHarnesses === undefined ? settings : { ...settings, detectedHarnesses }
   }
   const disposers: Array<() => void> = []
-  if (options?.pulse) {
-    disposers.push(webServer.register({
-      kind: 'exact', path: PULSE_PATH,
-      handler: async (request, response, peer) => {
-        if (request.method !== 'POST') { json(response, 405, { error: 'POST required' }); return }
-        if (!isLocalRuntimePathWrite(ctx, request, peer) || !admittedBrowser(ctx, request, peer)) {
-          json(response, 403, { error: 'Orbit requires a local authenticated browser' }); return
-        }
-        const engine = options.pulse?.()
-        if (!engine) { json(response, 503, { error: 'Orbit disabled or unavailable' }); return }
-        let input: unknown
-        try { input = await readBody(request, 64 * 1024) }
-        catch (error) { void error; json(response, 400, { error: 'Invalid Orbit request' }); return }
-        if (engine.signal.aborted || engine !== options.pulse?.()) {
-          json(response, 503, { error: 'Orbit disabled or unavailable' }); return
-        }
-        const binding = bindMailbox.safeParse(input)
-        if (binding.success) {
-          try { json(response, 200, await engine.bindMailbox(binding.data)) }
-          catch (error) { void error; json(response, 409, { error: 'Mailbox binding unavailable' }) }
-          return
-        }
-        const privateRead = taskArchive.or(outputPage).or(routing).safeParse(input)
-        if (privateRead.success) {
-          const page = privateRead.data
-          try { json(response, 200, page.op === 'routing' ? await engine.routing() : engine.history(page)) }
-          catch (error) {
-            ctx.logger.debug('Orbit private read failed: %s', error)
-            json(response, 409, { error: 'Orbit page unavailable' })
-          }
-          return
-        }
-        const history = recall.safeParse(input)
-        if (history.success) {
-          try { json(response, 200, await engine.recall.query(history.data)) }
-          catch (error) {
-            ctx.logger.debug('Orbit recall failed: %s', error)
-            json(response, 409, { error: 'Orbit history unavailable or filters changed' })
-          }
-          return
-        }
-        const parsed = pulseCommand.safeParse(input)
-        if (!parsed.success) { json(response, 400, { error: 'Invalid Orbit command' }); return }
-        try {
-          const c = parsed.data
-          const mail = c.op === 'remove' && engine.view().rules.some(r => r.id === c.id && r.spec?.kind === 'mail' && r.health !== 'unbound')
-          json(response, 200, mail ? await engine.removeMailbox(c.id) : engine.request(c))
-        }
-        catch (error) {
-          ctx.logger.debug('Orbit command failed: %s', error)
-          json(response, 409, { error: 'Orbit state changed or unavailable' })
-        }
-      },
-    }))
-    disposers.push(webServer.register({
-      kind: 'exact', path: PULSE_STREAM_PATH,
-      handler: (request, response, peer) => {
-        if (request.method !== 'GET') { json(response, 405, { error: 'GET required' }); return }
-        const address = request.socket?.remoteAddress
-        const localSocket = address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
-        const fetchSite = request.headers?.['sec-fetch-site']
-        if (!localSocket || (fetchSite !== undefined && fetchSite !== 'same-origin') || !admittedBrowser(ctx, request, peer)) {
-          json(response, 403, { error: 'Orbit stream requires a local authenticated browser' }); return
-        }
-        const engine = options.pulse?.()
-        if (!engine) { json(response, 503, { error: 'Orbit disabled or unavailable' }); return }
-        if (typeof response.write !== 'function') {
-          json(response, 200, engine.view()); return
-        }
-        response.writeHead(200, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache, no-transform',
-          'connection': 'keep-alive',
-          'x-accel-buffering': 'no',
-        })
-        response.flushHeaders?.()
-        let closed = false
-        const push = () => {
-          if (closed) return
-          try {
-            response.write?.(`event: view\ndata: ${JSON.stringify(engine.view())}\n\n`)
-          } catch {
-            cleanup()
-          }
-        }
-        const unsubscribe = engine.subscribe(push)
-        const heartbeat = setInterval(() => {
-          if (closed) return
-          try { response.write?.(': keepalive\n\n') } catch { cleanup() }
-        }, 15_000)
-        heartbeat.unref?.()
-        const cleanup = () => {
-          if (closed) return
-          closed = true
-          clearInterval(heartbeat)
-          engine.signal.removeEventListener('abort', cleanup)
-          unsubscribe()
-          try { response.end() } catch { /* already closed */ }
-        }
-        request.on('close', cleanup)
-        request.on('error', cleanup)
-        response.on?.('close', cleanup)
-        engine.signal.addEventListener('abort', cleanup, { once: true })
-        if (engine.signal.aborted) cleanup()
-        else push()
-      },
-    }))
-  }
   const checkPluginUpdate = options?.checkPluginUpdate
   if (checkPluginUpdate !== undefined) disposers.push(webServer.register({
     kind: 'exact', path: PLUGIN_UPDATE_ROUTE,
@@ -657,7 +544,7 @@ export function registerControlRoutes(
           if (!isLocalRuntimePathWrite(ctx, request, peer) || !admittedBrowser(ctx, request, peer)) {
             json(response, 403, { error: 'Experiments require a local authenticated browser' }); return
           }
-          if ([body.expEnabled, body.expOrbitEnabled].some(value => value !== undefined && typeof value !== 'boolean')) {
+          if (body.expEnabled !== undefined && typeof body.expEnabled !== 'boolean') {
             json(response, 400, { error: 'Experimental switches must be boolean' }); return
           }
         }
@@ -692,9 +579,6 @@ export function registerControlRoutes(
         const appearance = body.appearance === undefined ? undefined : appearanceSchema.parse(body.appearance)
         const current = readRemoteBridgeSettings()
         const flags = experiments({ ...current, ...body })
-        if (body.expOrbitEnabled === true && !flags.expEnabled) {
-          json(response, 400, { error: 'Enable experimental features before enabling Orbit' }); return
-        }
         let claudeRuntime = current.claudeRuntime
         if (body.claudeRuntime !== undefined) {
           if (!options?.refreshClaudeDiscovery) throw new Error('Claude runtime is not editable')
@@ -765,18 +649,6 @@ export function registerControlRoutes(
           return
         }
         writeRemoteBridgeSettings(saved)
-        if (changesExperiments) {
-          const revision = ++experimentRevision
-          try {
-            await options?.setOrbitEnabled?.(flags.expOrbitEnabled)
-          } catch (error) {
-            if (revision === experimentRevision && flags.expOrbitEnabled) {
-              writeRemoteBridgeSettings({ ...readRemoteBridgeSettings(), expOrbitEnabled: false })
-            }
-            ctx.logger.warn('Together Orbit: settings change failed: %s', error)
-            json(response, 503, { error: 'Orbit could not change state' }); return
-          }
-        }
         if (body.runtimePaths !== undefined) {
           for (const id of EXTERNAL_HARNESS_IDS) {
             if (isRuntimePathHarness(id) && runtimePaths?.[id] !== current.runtimePaths?.[id]) await options?.refreshRuntimeDiscovery?.(id)
@@ -784,7 +656,7 @@ export function registerControlRoutes(
         }
         if (body.claudeRuntime !== undefined) await options?.refreshClaudeDiscovery?.()
         if (body.disabled !== undefined || body.modelAvailability !== undefined || body.runtimePaths !== undefined || body.claudeRuntime !== undefined) {
-          options?.pulse?.()?.modelsChanged()
+          options?.onCatalogSettingsChanged?.()
         }
         if (body.agentTeamMode !== undefined && agentTeamMode !== undefined && agentTeamMode !== 'manual') {
           const agents = (ctx as unknown as { get(key: string): unknown }).get('agents') as
@@ -799,8 +671,7 @@ export function registerControlRoutes(
           }
         }
         const view = await withDetection(saved)
-        const confirmed = { ...view, ...experiments(readRemoteBridgeSettings()) }
-        json(response, 200, body.team === undefined ? confirmed : { ...confirmed, teamRevision: templateRevision(saved.team) })
+        json(response, 200, body.team === undefined ? view : { ...view, teamRevision: templateRevision(saved.team) })
       } catch (error: unknown) {
         json(response, 400, { error: error instanceof Error ? error.message : String(error) })
       }

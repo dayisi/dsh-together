@@ -1,7 +1,6 @@
 import { SIDE_TOOL, sideContext, sidePrompt, sideToolEnabled } from './side-chat.ts'
 import { SharedToolEventMapper, SharedToolReceipts, recordSharedToolResult } from './shared-tool-results.ts'
 import { PersistedNativeTasks } from './native-task-state.ts'
-import { usesWorkerEffort } from './pulse/worker-effort.ts'
 import { createLlmError, federatedError } from './harness-errors.ts'
 import { harnessAvailable, modelAvailable } from './selection-availability.ts'
 import { EXTERNAL_HARNESS_IDS, HARNESS_IDS, isHarness } from './harness-ids.ts'
@@ -13,7 +12,7 @@ import { beginHandoffDelivery } from './handoff-delivery.ts'
 
 import { SESSION_QUERY_TOOL } from './session-query-tool.ts'
 import { modelReferenceMessage, originalReferenceMessage } from './session-mentions.ts'
-import { isOrbitAgent } from './pulse/native-session.ts'
+import { isIsolatedAgent } from './isolated-session.ts'
 import { productApproval } from './approval-origin.ts'
 import { formatApprovalReason } from './approval-copy.ts'
 import { resolveApprovalLocale } from './auto-approve.ts'
@@ -693,7 +692,7 @@ export class FederatedHarnessRuntime extends Service {
     const agent = this.liveAgents?.get(SessionId(sessionId))
     const cwd = agent?.session.header.cwd
     const directory = this.directory
-    if (!agent || !cwd || !directory || isFederatedMember(agent.session) || isOrbitAgent(agent)) return null
+    if (!agent || !cwd || !directory || isFederatedMember(agent.session) || isIsolatedAgent(agent)) return null
     const state = await this.state.read(agent.session)
     const harness = state.selected.harness
     if (this.disposedAgents.has(agent) || harness === 'dsh' || harness !== expected) return null
@@ -762,6 +761,20 @@ export class FederatedHarnessRuntime extends Service {
         attachments: images.map(({ name, mediaType, data }) => ({ mediaType, sizeBytes: data.byteLength, ...(name === undefined ? {} : { name }) })),
       }),
     }
+  }
+
+  private readonly ephemeralEffortSessions = new WeakSet<Agent['session']>()
+
+  /** Whether global per-model effort persistence is suppressed for this session. */
+  usesEphemeralEffort(session: Agent['session']): boolean {
+    return this.ephemeralEffortSessions.has(session)
+  }
+
+  /** Run a worker selection/turn without overwriting global per-model effort preferences. */
+  async withEphemeralEffort<T>(session: Agent['session'], run: () => Promise<T>): Promise<T> {
+    if (this.ephemeralEffortSessions.has(session)) throw new Error('Worker selection already in use')
+    this.ephemeralEffortSessions.add(session)
+    try { return await run() } finally { this.ephemeralEffortSessions.delete(session) }
   }
 
   /** Query Side Chat sharing; only its explicit enable action persists a change. */
@@ -836,7 +849,7 @@ export class FederatedHarnessRuntime extends Service {
       this.toolRequestPoller = undefined
     }, 'federated-harness: shared tool request poller')
     ctx.effect(() => ctx.on('agent/created', async ({ agent, signal }) => {
-      if (isOrbitAgent(agent)) return
+      if (isIsolatedAgent(agent)) return
       try {
         if (agent.session.header.parentSession === undefined) {
           const teamMode = readRemoteBridgeSettings(this.config.remoteSettingsPath).agentTeamMode ?? DEFAULT_AGENT_TEAM_MODE
@@ -1152,7 +1165,7 @@ export class FederatedHarnessRuntime extends Service {
       && current.selected.effort === selectedEffort
       ? current
       : await this.state.select(agent.session, harness, selectedMode, selectedModel, selectedEffort)
-    if (effort !== undefined && !usesWorkerEffort(agent.session) && selected.selected.harness !== 'dsh' && selected.selected.model !== undefined && selected.selected.effort !== undefined) {
+    if (effort !== undefined && !this.usesEphemeralEffort(agent.session) && selected.selected.harness !== 'dsh' && selected.selected.model !== undefined && selected.selected.effort !== undefined) {
       this.recordModelEffort(selected.selected)
     }
     if (agent.status === 'idle' && current.selected.harness !== 'dsh'
@@ -1506,7 +1519,7 @@ export class FederatedHarnessRuntime extends Service {
     payload: PreStepPayload,
     next: () => Promise<PreStepDecision>,
   ): Promise<PreStepDecision> {
-    if (isOrbitAgent(payload.agent) || isFederatedMember(payload.agent.session)) return next()
+    if (isIsolatedAgent(payload.agent) || isFederatedMember(payload.agent.session)) return next()
     let state = await this.state.read(payload.agent.session)
     if (this.state.isUnpersisted(payload.agent.session)) {
       const recovered = inheritedHarnessSelection(payload.agent.session, this.providers, state.selected.mode)
@@ -1618,7 +1631,7 @@ export class FederatedHarnessRuntime extends Service {
       || decision.messages.some(message => message.source.kind === 'user') || continuation !== undefined)) {
       throw new Error('Native commands must run separately from other inputs.')
     }
-    if (payload.step === 1 && !usesWorkerEffort(payload.agent.session)) this.recordModelEffort(state.selected)
+    if (payload.step === 1 && !this.usesEphemeralEffort(payload.agent.session)) this.recordModelEffort(state.selected)
     // The native loop owns its steps and admitted input. An external leg's
     // oversized surface is replaced before returning, without synthetic steps.
     if (harness === 'dsh') {

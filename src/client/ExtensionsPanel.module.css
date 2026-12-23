@@ -21,7 +21,15 @@
 }
 .copy { min-width: 0; }
 .copyClickable { cursor: pointer; }
-.title { font-size: 13px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+.title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
 .detail, .extra, .footer { font-size: 12px; color: var(--dsw-alias-label-tertiary); line-height: 1.55; }
 .detail { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .extra { grid-column: 2 / -1; overflow-wrap: anywhere; }

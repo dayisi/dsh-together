@@ -616,12 +616,18 @@ describe('Harness settings interactions', () => {
     expect(props.command).not.toHaveBeenCalled()
   })
 
-  it('reveals Orbit only after explicit risk acknowledgement and never restores it by enabling the parent', async () => {
-    await render()
+  it('reveals Orbit with an experimental tag in Extensions only after explicit risk acknowledgement', async () => {
+    const manager = { listBundles: async () => ({ ok: true as const, value: [] }) }
+    await render({ loadExtensions: async () => ({ manager, bundles: [] }) })
+
+    // Orbit is hidden in Extensions by default
+    await tab(zh['settings.tab.extensions'])
+    expect(find<HTMLElement>('[id$="-extensions-panel"]').textContent).not.toContain('Orbit 调度台')
+
+    // Enable Experimental features in General via risk confirmation dialog
+    await tab(zh['settings.tab.general'])
     const parent = find<HTMLInputElement>('[aria-label="实验性功能"]')
-    const orbit = () => container.querySelector<HTMLInputElement>('[aria-label="Orbit"]')
     expect(parent.checked).toBe(false)
-    expect(orbit()).toBeNull()
     await click(parent)
     const dialog = () => find<HTMLElement>('[role="dialog"]')
     expect(dialog().textContent).toContain('开启实验性功能？')
@@ -630,52 +636,41 @@ describe('Harness settings interactions', () => {
     await click(find('[role="dialog"] button'))
     expect(patches).toEqual([])
     expect(parent.checked).toBe(false)
-    expect(orbit()).toBeNull()
-    const confirm = async () => {
-      await click(parent)
-      expect(find<HTMLInputElement>('[role="dialog"] input').checked).toBe(false)
-      await click(find('[role="dialog"] input'))
-      await click(find('[role="dialog"] button:last-child'))
-    }
-    await confirm()
-    expect(patches).toEqual([{ expEnabled: true, expOrbitEnabled: false }])
-    expect(orbit()?.checked).toBe(false)
-    expect(orbit()?.parentElement?.textContent).toContain('Orbit实验')
-    await click(orbit()!)
-    expect(patches.at(-1)).toEqual({ expOrbitEnabled: true })
-    expect(orbit()?.checked).toBe(true)
+
     await click(parent)
-    expect(patches.at(-1)).toEqual({ expEnabled: false, expOrbitEnabled: false })
-    expect(orbit()).toBeNull()
-    await confirm()
-    expect(orbit()?.checked).toBe(false)
+    expect(find<HTMLInputElement>('[role="dialog"] input').checked).toBe(false)
+    await click(find('[role="dialog"] input'))
+    await click(find('[role="dialog"] button:last-child'))
+    expect(patches).toEqual([{ expEnabled: true }])
+    expect(parent.checked).toBe(true)
+
+    // Orbit now appears in Extensions with the Experimental tag
+    await tab(zh['settings.tab.extensions'])
+    const extensionsPanel = find<HTMLElement>('[id$="-extensions-panel"]')
+    const orbitCopy = extensionsPanel.querySelector('[title="dsh-orbit"], [title^="dsh-orbit · "]')
+    expect(orbitCopy).not.toBeNull()
+    expect(orbitCopy?.textContent).toContain('Orbit 调度台')
+    expect(orbitCopy?.textContent).toContain(zh['settings.experiments.tag'])
+
+    // Turning Experimental features off hides Orbit again
+    await tab(zh['settings.tab.general'])
+    await click(parent)
+    expect(patches.at(-1)).toEqual({ expEnabled: false })
+    await tab(zh['settings.tab.extensions'])
+    expect(find<HTMLElement>('[id$="-extensions-panel"]').textContent).not.toContain('Orbit 调度台')
   })
 
   it('keeps experimental features hidden if saving opt-in fails', async () => {
-    await render()
+    const manager = { listBundles: async () => ({ ok: true as const, value: [] }) }
+    await render({ loadExtensions: async () => ({ manager, bundles: [] }) })
     failSave = true
     const parent = find<HTMLInputElement>('[aria-label="实验性功能"]')
     await click(parent)
     await click(find('[role="dialog"] input'))
     await click(find('[role="dialog"] button:last-child'))
     expect(parent.checked).toBe(false)
-    expect(container.querySelector('[aria-label="Orbit"]')).toBeNull()
-  })
-
-  it('propagates a confirmed Orbit switch even if the page closed during the write', async () => {
-    settings = { dshRemoteMode: 'native', expEnabled: true }
-    await render()
-    const response = Promise.withResolvers<Response>()
-    const confirmed = vi.fn()
-    window.addEventListener(HARNESS_SETTINGS_CHANGED, confirmed)
-    onTestFinished(() => window.removeEventListener(HARNESS_SETTINGS_CHANGED, confirmed))
-    vi.mocked(fetch).mockImplementationOnce(() => response.promise)
-    await click(find('[aria-label="Orbit"]'))
-    expect(confirmed).not.toHaveBeenCalled()
-    await act(async () => { root.render(null) })
-    response.resolve(Response.json({ ...settings, expOrbitEnabled: true }))
-    await vi.waitFor(() => expect(confirmed).toHaveBeenCalledOnce())
-    expect(confirmed.mock.calls[0]![0].detail).toMatchObject({ expEnabled: true, expOrbitEnabled: true })
+    await tab('扩展功能')
+    expect(find<HTMLElement>('[id$="-extensions-panel"]').textContent).not.toContain('Orbit 调度台')
   })
 
   it('saves instruction debugging from the last row of General only', async () => {
@@ -2480,6 +2475,7 @@ describe('Harness settings interactions', () => {
     })
     await tab('扩展功能')
     const panel = find<HTMLElement>('[id$="-extensions-panel"]')
+    expect(panel.textContent).not.toContain('Orbit 调度台')
     expect(panel.textContent).toContain('侧边对话')
     expect(panel.textContent).toContain('智能标题')
     expect(panel.textContent).toContain('增强目标')

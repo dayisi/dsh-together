@@ -1,4 +1,3 @@
-import { withWorkerEffort } from '../src/pulse/worker-effort.ts'
 import { testPreStep, sharedToolEnvelope } from './tool-turn-fixture.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -493,7 +492,7 @@ describe('FederatedHarnessRuntime', () => {
     const key = `codex/${model}`
     await atomicWriteJson(path, { dshRemoteMode: 'native', modelEfforts: { [key]: 'low' } })
     const saved = () => JSON.parse(readFileSync(path, 'utf8')).modelEfforts[key]
-    await withWorkerEffort(session, async () => {
+    await ctx.federatedHarness.withEphemeralEffort(session, async () => {
       await ctx.federatedHarness.select(agent, 'codex', 'default', model, false, 'high')
       expect(saved()).toBe('low')
       const messages = [input('worker prompt')]

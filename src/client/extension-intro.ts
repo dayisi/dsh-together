@@ -25,6 +25,59 @@ export interface ExtensionIntroDoc {
 
 const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name' | 'gallery'>>> = {
   zh: {
+    'dsh-orbit': {
+      tagline: '多 Agent 调度台，统一分派、验收并追踪跨工作区并行任务',
+      summary: '在左侧栏提供独立的 **Orbit 调度台**。你可以一次性交代多项任务，由调度器（Router）按职责与路由策略自动挑选最合适的 Harness 与模型并行执行、独立验收，并支持定时任务、自动化条件和只读邮箱触发器。',
+      badges: ['多 Agent 并行调度', '策略与职责路由', '定时 / 条件 / 邮箱触发器', '独立运行或联动 Together'],
+      blocks: [
+        { kind: 'heading', text: '核心特性' },
+        {
+          kind: 'highlights',
+          items: [
+            {
+              title: '任务拆解、并行派工与独立验收',
+              description: '调度器按任务依赖管理并发线程，自动跟进执行进度，并在执行完成后独立复核验收，必要时挂起等你确认。',
+            },
+            {
+              title: '多策略职责路由与思考强度',
+              description: '内置智能、均衡、高效三套策略并支持自定义策略；按职责维护模型优先级，自动结合模型资料与额度状态选路。',
+            },
+            {
+              title: '定时、自动化条件与只读邮箱触发器',
+              description: '支持 Cron 定时提醒、无 Shell 的任务/线程状态条件触发，以及不读正文的只读 IMAP/OAuth 邮件提醒。',
+            },
+            {
+              title: '共享笔记记忆与跨会话检索',
+              description: '支持「记住…」自动沉淀全局或工作区偏好，并提供 Orbit 专属聊天记录与任务看板检索。',
+            },
+          ],
+        },
+        { kind: 'heading', text: '典型使用流程' },
+        {
+          kind: 'steps',
+          items: [
+            {
+              title: '从左侧栏进入 Orbit 调度台',
+              detail: '安装并启用 `@harness-together/orbit` 后，点击左侧导航中的 **Orbit** 入口即可打开调度台。',
+            },
+            {
+              title: '自然交代任务或 @ 指定目标',
+              detail: '直接描述需求，或输入 `@` 精准指定 Harness、模型组合、活动线程或工作区，多个任务将自动并行推进。',
+            },
+            {
+              title: '随时调整路由策略与触发器',
+              detail: '在「路由」和「触发器」页签中管理各职责的模型优先级，或配置工作日晨报、挂起提醒与只读邮件规则。',
+            },
+          ],
+        },
+        {
+          kind: 'callout',
+          tone: 'tip',
+          title: '与 Harness Together 自动升级联动',
+          text: 'Orbit 支持仅用 DSH 原生模型独立运行；检测到 **Harness Together** 处于启用状态时，会自动通过 `togetherHost` / `togetherClient` 接口无缝接入所有外部 Harness、模型资料与套餐额度。',
+        },
+      ],
+    },
     'dsh-intelligent-ui': {
       tagline: '在回答中直接查看图表、操作交互控件',
       summary: '渲染模型写出的图形和交互界面。阅读内联图形不需要配置额外模型。',
@@ -183,6 +236,59 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
     },
   },
   en: {
+    'dsh-orbit': {
+      tagline: 'Multi-agent dispatch console to route, verify, and track parallel work across workspaces',
+      summary: 'Adds a dedicated **Orbit** dispatch panel in the left sidebar. Hand off multiple tasks in one place while the Router matches duties to models, runs worker threads in parallel, independently verifies outputs, and reacts to schedules, condition rules, or read-only mail triggers.',
+      badges: ['Multi-Agent Dispatch', 'Duty & Strategy Routing', 'Cron / Rule / Mail Triggers', 'Standalone or Together'],
+      blocks: [
+        { kind: 'heading', text: 'Key capabilities' },
+        {
+          kind: 'highlights',
+          items: [
+            {
+              title: 'Parallel dispatch & independent review',
+              description: 'Tracks prerequisites and concurrency slots across workspaces, streams live progress, and reviews worker results before marking tasks done.',
+            },
+            {
+              title: 'Duty-based routing strategies',
+              description: 'Ships Smart, Balanced, and Efficient strategies plus custom strategies, ranking Harness/model combinations with model catalog and quota context.',
+            },
+            {
+              title: 'Cron, condition, and read-only mail triggers',
+              description: 'Run recurring schedules, shell-free state-condition alerts, or header-only IMAP/OAuth mail triggers that never auto-dispatch from untrusted mail.',
+            },
+            {
+              title: 'Shared notes & scoped history search',
+              description: 'Say “remember…” to keep global or workspace preferences, and search Orbit chats and linked worker sessions from one timeline.',
+            },
+          ],
+        },
+        { kind: 'heading', text: 'Typical workflow' },
+        {
+          kind: 'steps',
+          items: [
+            {
+              title: 'Open Orbit from the left sidebar',
+              detail: 'Enable `@harness-together/orbit` and click the **Orbit** icon in DSH’s left rail to enter the dispatch workspace.',
+            },
+            {
+              title: 'Describe goals or @-target a harness',
+              detail: 'Send plain instructions or type `@` to target a specific Harness, model combo, active thread, or workspace.',
+            },
+            {
+              title: 'Tune routing & triggers anytime',
+              detail: 'Customize per-duty model priority lists in the Routing view or add recurring schedules, alerts, and mail watchers.',
+            },
+          ],
+        },
+        {
+          kind: 'callout',
+          tone: 'tip',
+          title: 'Automatic multi-Harness upgrade with Together',
+          text: 'Orbit runs standalone with native DSH models and automatically upgrades via `togetherHost` / `togetherClient` when **Harness Together** is enabled, unlocking external Harnesses, model insights, and quota-aware routing.',
+        },
+      ],
+    },
     'dsh-intelligent-ui': {
       tagline: 'Read charts and use controls inside answers',
       summary: 'Render diagrams and interactive tools written by the model. Inline rendering requires no extra model.',

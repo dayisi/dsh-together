@@ -960,7 +960,7 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
         ref={triggerRef}
         type="button"
         className={css.trigger}
-        aria-label={orbit ? t('pulse.model') : t('trigger.aria')}
+        aria-label={orbit ? t('picker.externalModel') : t('trigger.aria')}
         aria-haspopup="dialog" aria-expanded={open}
         disabled={locked || projection === undefined || busy}
         onClick={() => {
@@ -1188,7 +1188,7 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
           {!preferencesReady ? null : (
             <div className={css.footer}>
               {orbit && <button type="button" className={css.automatic} aria-pressed={orbit.automatic}
-                title={t('pulse.modelAutoDesc')} disabled={busy || locked} onClick={() => void selectOrbit('')}>{t('pulse.modelAuto')}</button>}
+                title={t('picker.autoDesc')} disabled={busy || locked} onClick={() => void selectOrbit('')}>{t('picker.auto')}</button>}
               {activeQuota?.status === 'ready'
                 ? <HarnessQuota key={activeHarness} quota={activeQuota} style={quotaStyle} t={t}
                     onOpen={refreshOnQuotaHover ? handleQuotaHoverOpen : undefined} /> : null}

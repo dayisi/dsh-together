@@ -1,5 +1,4 @@
-import { createHash } from 'node:crypto'
-import { rm, mkdir, readFile, readdir, copyFile } from 'node:fs/promises'
+import { rm, mkdir, readFile, copyFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { basename, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,15 +7,8 @@ import { build } from 'esbuild'
 const root = new URL('../', import.meta.url)
 const lib = new URL('./lib/', root)
 const { name: packageName, version: packageVersion, dependencies } = JSON.parse(await readFile(new URL('./package.json', root), 'utf8'))
-// A linked plugin can hot-reload only its client without changing its package version.
-const pulseDir = new URL('./src/pulse/', root)
-const routerHash = createHash('sha256').update(await readFile(new URL('./src/index.ts', root)))
-for (const file of (await readdir(pulseDir)).filter(file => file.endsWith('.ts')).sort()) {
-  routerHash.update(file).update(await readFile(new URL(file, pulseDir)))
-}
 const versionDefine = {
   __TOGETHER_VERSION__: JSON.stringify(packageVersion),
-  __PULSE_ROUTER_BUILD__: JSON.stringify(routerHash.digest('hex').slice(0, 16)),
 }
 
 await rm(lib, { recursive: true, force: true })
@@ -49,7 +41,6 @@ await build({
   platform: 'node',
   target: 'node22',
   sourcemap: true,
-  // Ship the cron parser, condition evaluator and the read-only IMAP adapter with the Host.
   external: ['@deepseek-ai/*', ...Object.keys(dependencies)],
   banner: { js: `import { createRequire as makeTogetherRequire } from 'node:module'; const require = makeTogetherRequire(import.meta.url);` },
   define: versionDefine,

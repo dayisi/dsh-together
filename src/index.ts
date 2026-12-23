@@ -40,7 +40,7 @@ import { DEFAULT_HANDOFF_LIMITS, type HandoffLimits, type HandoffMode } from './
 import { materializeNotesSkill, materializeUnifiedSkill, materializeTeamSkill } from './federated-mcp.ts'
 import { installLightweightSessionReferences } from './session-mentions.ts'
 import { sessionQueryDefinition } from './session-query-tool.ts'
-import { isOrbitTool } from './pulse/native-session.ts'
+import { isIsolatedTool } from './isolated-session.ts'
 import { registerNativeNotesTools } from './native-notes-tools.ts'
 import { federatedRoot } from './notes-paths.ts'
 import { installFederatedHarnessProjection } from './projection.ts'
@@ -54,12 +54,22 @@ import { FederatedHarnessRuntime } from './runtime.ts'
 import {
   AutoApproveReviewer, AutoApproveSettingsStore, autoApproveAuditPath, autoApproveAuditSink,
 } from './auto-approve.ts'
-import { orbitLifecycle } from './pulse/lifecycle.ts'
-import { createPulseHost } from './pulse/host.ts'
-import { PulseEngine, type PulseLimits } from './pulse/engine.ts'
-import { openPulseStore } from './pulse/store.ts'
-export type { PulseJob, PulseSignal, PulseTrigger, PulseWorker, PulseRegistry } from './pulse/extensions.ts'
-export type { PulseRoute } from './pulse/protocol.ts'
+import { createTogetherHostApi } from './together-host-api.ts'
+export {
+  createTogetherHostApi,
+  type CreateTogetherHostApiDeps,
+  type TogetherExternalModelCatalog,
+  type TogetherHostApi,
+  type TogetherHostInsightsApi,
+  type TogetherSessionSelection,
+  type TogetherWorkerSelectionOptions,
+} from './together-host-api.ts'
+export {
+  isIsolatedAgent,
+  isIsolatedTool,
+  runIsolatedTurn,
+  type IsolatedTurnRequest,
+} from './isolated-session.ts'
 import { registerControlRoutes } from './control-routes.ts'
 import { createModelInsightStore, DEFAULT_MODEL_INSIGHTS_REFRESH_HOURS, MODEL_INSIGHTS_MIN_REFRESH_HOURS } from './model-insight-store.ts'
 import { DEFAULT_GATED_TOOL_PREFIXES, actionText, gatedTool, isEffectfulTool, isInheritedDefinition, requiresHostToolReview } from './tool-gate.ts'
@@ -231,7 +241,6 @@ export interface ZcodeConfig {
 
 /** Deployment configuration for Session routing and both product adapters. */
 export interface Config {
-  readonly pulse?: Partial<PulseLimits>
   /** Resolve canonical session mentions to ids and a retrieval hint instead of a snapshot. */
   readonly lightweightSessionReferences?: boolean
   /** Deployment limits for configured official member children. */
@@ -413,13 +422,7 @@ const zcodeSchema: z<ZcodeConfig> = z.object({
     .default(DEFAULT_DISPOSE_GRACE_MS),
 })
 
-const pulseDefaults: PulseLimits = { workers: 0, timeoutMs: 0, batchMs: 150 }
 export const Config: z<Config> = z.object({
-  pulse: z.object({
-    workers: z.number().step(1).min(0).max(32).default(pulseDefaults.workers),
-    timeoutMs: z.number().step(1).min(0).max(MAX_TIMER_DELAY_MS).default(pulseDefaults.timeoutMs),
-    batchMs: z.number().step(1).min(0).max(5000).default(pulseDefaults.batchMs),
-  }),
   lightweightSessionReferences: z.boolean().default(true),
   team: z.object({
     maxDepth: z.number().step(1).min(1).max(16).default(DEFAULT_TEAM_LIMITS.maxDepth),
@@ -910,7 +913,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (call.agent !== undefined) {
         for (const key of scopeChainOf(call.agent).slice(1)) inherited.push(lookupDefinition(call.name, key))
       }
-      const unclassified = !isOrbitTool(call.agent, resolvedDefinition) && requiresHostToolReview(call.name, isInheritedDefinition(resolvedDefinition, inherited))
+      const unclassified = !isIsolatedTool(call.agent, resolvedDefinition) && requiresHostToolReview(call.name, isInheritedDefinition(resolvedDefinition, inherited))
       return { unclassified, required: unclassified || gatedTool(call.name, resolved.gatedToolPrefixes) }
     }
     const approvedExecutions = new WeakSet<object>()
@@ -1003,28 +1006,32 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }, { prepend: true })
   })
+  const catalogSettingsListeners = new Set<() => void>()
+  const notifyCatalogSettingsChanged = () => {
+    for (const listener of [...catalogSettingsListeners]) {
+      try { listener() } catch { /* ignore subscriber error */ }
+    }
+  }
+  ctx.provide('togetherHost', createTogetherHostApi({
+    ctx,
+    runtime,
+    catalog,
+    localHarnesses,
+    dataRoot: notesRoot,
+    quotaStore,
+    modelInsights,
+    onSettingsChanged: listener => {
+      catalogSettingsListeners.add(listener)
+      return () => { catalogSettingsListeners.delete(listener) }
+    },
+  }))
   // The routes wait for the web server: a profile composes it after this
   // plugin, so registering at apply time would find no registrar and leave the
   // settings panel without a backend.
   ctx.inject(['webServer'], (routeCtx) => {
-    const orbit = orbitLifecycle(routeCtx, scope => {
-      const { ext, port } = createPulseHost(scope, runtime, catalog, localHarnesses, notesRoot, quotaStore, modelInsights)
-      const store = openPulseStore(notesRoot)
-      try {
-        scope.provide('togetherPulse', ext.scopedRegistry(scope))
-        const engine = new PulseEngine(store, ext, port, { ...pulseDefaults, ...config.pulse })
-        scope.effect(() => () => engine.dispose(), 'Together Orbit: scheduler')
-        return engine
-      } catch (error) {
-        store.history.close()
-        throw error
-      }
-    })
-    if (readRemoteBridgeSettings().expOrbitEnabled) {
-      void orbit.setOrbitEnabled(true).catch(error => routeCtx.logger.warn('Together Orbit: cannot open local state: %s', error))
-    }
     const disposers = registerControlRoutes(routeCtx, autoApprove, {
-      federatedRoot: notesRoot, localHarnesses, canSetRuntimePath, ...orbit,
+      federatedRoot: notesRoot, localHarnesses, canSetRuntimePath,
+      onCatalogSettingsChanged: notifyCatalogSettingsChanged,
       ...(claudeEnabled ? { refreshClaudeDiscovery: () => refreshDiscovery('claude') } : {}),
       refreshRuntimeDiscovery: refreshDiscovery,
       modelInsights,
