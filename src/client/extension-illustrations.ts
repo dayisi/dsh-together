@@ -454,5 +454,162 @@ export function extensionIllustrations(name: Extension, locale: IntroLocale): re
           svg: goalPlusLoopSvg(locale),
         },
       ]
+    case 'dsh-style-plus':
+      return [
+        {
+          id: 'materials',
+          label: isZh ? '层级布局与玻璃材质' : 'Layered Frame & Glass',
+          caption: isZh
+            ? '悬浮层级架构搭配 7 套精选色卡（含 Together 星轨配色）、磨砂/液态玻璃全局材质与左下角事件提醒器。'
+            : 'Layered window architecture paired with 7 curated palettes (including Together), Frosted/Liquid glass materials, and left-rail event reminders.',
+          svg: stylePlusMaterialSvg(locale),
+        },
+        {
+          id: 'dashboard',
+          label: isZh ? '模块化起始页与桌面伙伴' : 'Modular Home & Mascots',
+          caption: isZh
+            ? 'Bento 起始页看板汇聚用量热力图、费用统计、模型雷达与近期工作，输入框上沿可选小鸽子或小鲸鱼 Deepy 实时互动。'
+            : 'Bento start-page widgets display usage heatmaps, cost roll-ups, model radar, and recent threads, with interactive Little Dove or Deepy companions on the composer.',
+          svg: stylePlusDashboardSvg(locale),
+        },
+      ]
   }
+}
+
+function stylePlusMaterialSvg(locale: IntroLocale): string {
+  const isZh = locale === 'zh'
+  const title = isZh ? '悬浮层级布局 · 磨砂 / 液态玻璃与多引擎星轨' : 'Layered Frame · Frosted / Liquid Glass & Together Orbits'
+  const wsLabel = isZh ? '工作区与会话' : 'Workspaces'
+  const tab1 = isZh ? '对话' : 'Chat'
+  const tab2 = isZh ? '轨迹' : 'Trace'
+  const tab3 = isZh ? '画廊' : 'Gallery'
+  const userMsg = isZh ? '已自动切换 Together 星轨主题与磨砂材质' : 'Together constellation & frosted glass active'
+  const aiMsg = isZh ? '引擎徽标与环境光晕随当前选择的 Harness 实时联动。' : 'Hero badge & ambient glow adapt to the active Harness.'
+  const reminderBadge = isZh ? '事件提醒 · 2' : 'Reminders · 2'
+
+  return `<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${title}">
+  <defs>
+    <linearGradient id="sp-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <radialGradient id="sp-glow" cx="65%" cy="48%" r="54%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#8B5CF6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="632" height="292" rx="16" fill="${SURFACE_OUTER}" stroke="${BORDER_2}" stroke-width="1.2"/>
+  <rect x="14" y="14" width="40" height="272" rx="11" fill="${SURFACE_CARD}" stroke="${BORDER_1}"/>
+  <circle cx="34" cy="34" r="8" fill="url(#sp-accent)"/>
+  <circle cx="34" cy="64" r="5" fill="${TEXT_3}" opacity="0.45"/>
+  <circle cx="34" cy="90" r="5" fill="${TEXT_3}" opacity="0.35"/>
+  <rect x="23" y="236" width="22" height="22" rx="7" fill="rgba(16, 185, 129, 0.16)" stroke="#10B981" stroke-width="1"/>
+  <circle cx="42" cy="238" r="4.5" fill="#10B981"/>
+
+  <rect x="62" y="14" width="144" height="272" rx="12" fill="${SURFACE_CARD}" stroke="${BORDER_1}"/>
+  <text x="76" y="36" fill="${TEXT_2}" font-size="11" font-weight="600" font-family="system-ui, sans-serif">${wsLabel}</text>
+  <rect x="74" y="50" width="120" height="26" rx="7" fill="rgba(99, 102, 241, 0.14)"/>
+  <circle cx="85" cy="63" r="3.5" fill="#6366F1"/>
+  <rect x="95" y="60" width="84" height="6" rx="3" fill="${TEXT_1}" opacity="0.78"/>
+  <rect x="74" y="84" width="120" height="24" rx="7" fill="${SURFACE_SUB}"/>
+  <rect x="88" y="93" width="76" height="5" rx="2.5" fill="${TEXT_3}" opacity="0.5"/>
+  <rect x="74" y="218" width="120" height="26" rx="8" fill="rgba(16, 185, 129, 0.11)" stroke="rgba(16, 185, 129, 0.36)"/>
+  <text x="134" y="235" text-anchor="middle" fill="#10B981" font-size="10" font-weight="600" font-family="system-ui, sans-serif">${reminderBadge}</text>
+
+  <rect x="214" y="14" width="412" height="272" rx="14" fill="${SURFACE_CARD}" stroke="url(#sp-accent)" stroke-width="1.3"/>
+  <rect x="215" y="15" width="410" height="270" rx="13" fill="url(#sp-glow)"/>
+  <ellipse cx="426" cy="148" rx="158" ry="68" transform="rotate(-16 426 148)" fill="none" stroke="#6366F1" stroke-opacity="0.24" stroke-width="1.1"/>
+  <ellipse cx="426" cy="148" rx="126" ry="52" transform="rotate(19 426 148)" fill="none" stroke="#8B5CF6" stroke-opacity="0.22" stroke-width="1"/>
+  <circle cx="552" cy="112" r="4.5" fill="#10B981"/>
+  <circle cx="308" cy="186" r="4" fill="#D97757"/>
+  <circle cx="486" cy="196" r="4" fill="#38BDF8"/>
+
+  <rect x="352" y="24" width="136" height="24" rx="12" fill="${SURFACE_SUB}" stroke="${BORDER_1}"/>
+  <text x="377" y="40" text-anchor="middle" fill="${TEXT_1}" font-size="10" font-weight="600" font-family="system-ui, sans-serif">${tab1}</text>
+  <text x="420" y="40" text-anchor="middle" fill="${TEXT_3}" font-size="10" font-family="system-ui, sans-serif">${tab2}</text>
+  <text x="463" y="40" text-anchor="middle" fill="${TEXT_3}" font-size="10" font-family="system-ui, sans-serif">${tab3}</text>
+
+  <rect x="336" y="66" width="270" height="36" rx="18" fill="rgba(99, 102, 241, 0.16)" stroke="rgba(99, 102, 241, 0.45)" stroke-width="1.1"/>
+  <text x="471" y="88" text-anchor="middle" fill="${TEXT_1}" font-size="10.5" font-weight="500" font-family="system-ui, sans-serif">${userMsg}</text>
+
+  <rect x="236" y="116" width="352" height="58" rx="12" fill="${SURFACE_SUB}" stroke="${BORDER_2}"/>
+  <text x="252" y="140" fill="${TEXT_1}" font-size="11" font-weight="600" font-family="system-ui, sans-serif">Together · Style Plus</text>
+  <text x="252" y="159" fill="${TEXT_2}" font-size="10.5" font-family="system-ui, sans-serif">${aiMsg}</text>
+
+  <g transform="translate(240, 192)">
+    <circle cx="12" cy="10" r="7" fill="#4D6BFE"/>
+    <circle cx="32" cy="10" r="7" fill="#0D9488"/>
+    <circle cx="52" cy="10" r="7" fill="#7C5CFF"/>
+    <circle cx="72" cy="10" r="7" fill="#D97706"/>
+    <circle cx="92" cy="10" r="7" fill="#10B981"/>
+    <circle cx="112" cy="10" r="7" fill="#E11D74"/>
+    <circle cx="132" cy="10" r="8.5" fill="#6366F1" stroke="#FFFFFF" stroke-width="1.5"/>
+  </g>
+
+  <rect x="236" y="224" width="370" height="44" rx="12" fill="${SURFACE_CARD}" stroke="${BORDER_2}"/>
+  <rect x="250" y="241" width="176" height="6" rx="3" fill="${TEXT_3}" opacity="0.42"/>
+  <circle cx="584" cy="246" r="11" fill="url(#sp-accent)"/>
+</svg>`
+}
+
+function stylePlusDashboardSvg(locale: IntroLocale): string {
+  const isZh = locale === 'zh'
+  const title = isZh ? 'Bento 起始页看板 · 用量热力图、近期会话与桌面伙伴' : 'Bento Start Dashboard · Usage Heatmap, Recent Work & Mascots'
+  const card1 = isZh ? '30 天 Token 热力与费用' : '30-Day Token Heatmap & Cost'
+  const card2 = isZh ? '多引擎模型用量占比' : 'Cross-Harness Model Share'
+  const card3 = isZh ? '近期工作与一键引用' : 'Recent Work & @ Reference'
+  const lyric = isZh ? '♫ 桌面伙伴实时响应工作与音乐律动' : '♫ Live mascot reacts to turns & lyrics'
+
+  return `<svg viewBox="0 0 640 260" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${title}">
+  <rect x="4" y="4" width="632" height="252" rx="16" fill="${SURFACE_OUTER}" stroke="${BORDER_2}" stroke-width="1.2"/>
+  <text x="26" y="34" fill="${TEXT_1}" font-size="12.5" font-weight="600" font-family="system-ui, sans-serif">${title}</text>
+
+  <rect x="24" y="50" width="190" height="122" rx="12" fill="${SURFACE_CARD}" stroke="${BORDER_1}"/>
+  <text x="38" y="72" fill="${TEXT_2}" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">${card1}</text>
+  <text x="38" y="96" fill="#6366F1" font-size="17" font-weight="700" font-family="ui-monospace, monospace">12.4M</text>
+  <g transform="translate(38, 112)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="rgba(99,102,241,0.18)"/>
+    <rect x="16" y="0" width="12" height="12" rx="3" fill="rgba(99,102,241,0.38)"/>
+    <rect x="32" y="0" width="12" height="12" rx="3" fill="rgba(99,102,241,0.72)"/>
+    <rect x="48" y="0" width="12" height="12" rx="3" fill="#6366F1"/>
+    <rect x="64" y="0" width="12" height="12" rx="3" fill="rgba(99,102,241,0.52)"/>
+    <rect x="80" y="0" width="12" height="12" rx="3" fill="rgba(99,102,241,0.28)"/>
+    <rect x="96" y="0" width="12" height="12" rx="3" fill="rgba(99,102,241,0.85)"/>
+    <rect x="112" y="0" width="12" height="12" rx="3" fill="#6366F1"/>
+    <rect x="0" y="16" width="12" height="12" rx="3" fill="rgba(99,102,241,0.44)"/>
+    <rect x="16" y="16" width="12" height="12" rx="3" fill="#6366F1"/>
+    <rect x="32" y="16" width="12" height="12" rx="3" fill="rgba(99,102,241,0.24)"/>
+    <rect x="48" y="16" width="12" height="12" rx="3" fill="rgba(99,102,241,0.62)"/>
+    <rect x="64" y="16" width="12" height="12" rx="3" fill="#6366F1"/>
+    <rect x="80" y="16" width="12" height="12" rx="3" fill="rgba(99,102,241,0.48)"/>
+    <rect x="96" y="16" width="12" height="12" rx="3" fill="rgba(99,102,241,0.32)"/>
+    <rect x="112" y="16" width="12" height="12" rx="3" fill="rgba(99,102,241,0.78)"/>
+  </g>
+
+  <rect x="226" y="50" width="188" height="122" rx="12" fill="${SURFACE_CARD}" stroke="${BORDER_1}"/>
+  <text x="240" y="72" fill="${TEXT_2}" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">${card2}</text>
+  <rect x="240" y="90" width="152" height="10" rx="5" fill="rgba(77,107,254,0.22)"/>
+  <rect x="240" y="90" width="112" height="10" rx="5" fill="#4D6BFE"/>
+  <rect x="240" y="112" width="152" height="10" rx="5" fill="rgba(16,185,129,0.2)"/>
+  <rect x="240" y="112" width="86" height="10" rx="5" fill="#10B981"/>
+  <rect x="240" y="134" width="152" height="10" rx="5" fill="rgba(217,119,87,0.2)"/>
+  <rect x="240" y="134" width="64" height="10" rx="5" fill="#D97757"/>
+
+  <rect x="426" y="50" width="190" height="122" rx="12" fill="${SURFACE_CARD}" stroke="${BORDER_1}"/>
+  <text x="440" y="72" fill="${TEXT_2}" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">${card3}</text>
+  <rect x="440" y="86" width="162" height="24" rx="7" fill="${SURFACE_SUB}"/>
+  <circle cx="452" cy="98" r="3.5" fill="#10B981"/>
+  <rect x="462" y="95" width="112" height="6" rx="3" fill="${TEXT_1}" opacity="0.72"/>
+  <rect x="440" y="118" width="162" height="24" rx="7" fill="${SURFACE_SUB}"/>
+  <circle cx="452" cy="130" r="3.5" fill="#6366F1"/>
+  <rect x="462" y="127" width="96" height="6" rx="3" fill="${TEXT_2}" opacity="0.6"/>
+
+  <rect x="116" y="190" width="408" height="46" rx="14" fill="${SURFACE_CARD}" stroke="#6366F1" stroke-width="1.2"/>
+  <text x="136" y="217" fill="${TEXT_2}" font-size="10.5" font-family="system-ui, sans-serif">${lyric}</text>
+  <circle cx="486" cy="184" r="14" fill="#6366F1"/>
+  <circle cx="481" cy="182" r="2" fill="#FFFFFF"/>
+  <circle cx="491" cy="182" r="2" fill="#FFFFFF"/>
+  <path d="M482 188q4 3 8 0" stroke="#FFFFFF" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+</svg>`
 }

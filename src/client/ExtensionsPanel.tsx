@@ -66,6 +66,15 @@ function ExtensionIcon({ kind }: { kind: Extension | 'custom' }) {
       <path d="M12.5 1.75V5.25M10.75 3.5H14.25" />
     </svg></span>
   }
+  if (kind === 'dsh-style-plus') {
+    return <span className={css.icon}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M11.2 2.75C6.55 2.75 2.75 6.45 2.75 11.1c0 4.65 3.75 8.35 8.45 8.35 1.15 0 2-.8 2-1.85 0-.48-.2-.92-.52-1.26-.28-.3-.44-.7-.44-1.12 0-.95.77-1.72 1.72-1.72h1.64c2.15 0 3.85-1.65 3.85-3.75 0-3.95-3.7-7-8.25-7Z" />
+      <circle cx="7.2" cy="10.6" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="9.8" cy="7.1" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="14.3" cy="7.7" r="1.15" fill="currentColor" stroke="none" />
+      <path d="M18.6 15.4l.72 2.28 2.28.72-2.28.72-.72 2.28-.72-2.28-2.28-.72 2.28-.72.72-2.28Z" fill="currentColor" stroke="none" />
+    </svg></span>
+  }
   return <span className={css.icon}><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <rect x="3" y="3" width="6" height="6" rx="1.5" />
     <rect x="11" y="3" width="6" height="6" rx="1.5" />
@@ -79,6 +88,7 @@ function curatedTitle(name: Extension, t: PropsLocale<'federatedHarness'>['t']):
   if (name === 'dsh-side-chat') return t('extensions.side')
   if (name === 'dsh-smart-titles') return t('extensions.smartTitles')
   if (name === 'dsh-intelligent-ui') return t('extensions.intelligentUi')
+  if (name === 'dsh-style-plus') return t('extensions.stylePlus')
   return t('extensions.goalPlus')
 }
 
@@ -165,6 +175,15 @@ export function ExtensionsPanel({
         connected = data?.ok === true && data?.apiVersion === 1
       } catch (error) { /* An absent Goal Plus plugin has no status endpoint. */ }
       if (!signal.aborted) setReady(old => ({ ...old, 'dsh-goal-plus': connected }))
+    })()
+    void (async () => {
+      let connected = false
+      try {
+        const response = await fetch('/dsh-style-plus/username', { cache: 'no-store', signal })
+        const data = response.ok ? await response.json() : undefined
+        connected = typeof data?.username === 'string'
+      } catch (error) { /* An absent Style Plus plugin has no username endpoint. */ }
+      if (!signal.aborted) setReady(old => ({ ...old, 'dsh-style-plus': connected }))
     })()
     void (async () => {
       try {

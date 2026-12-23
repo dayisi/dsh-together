@@ -94,8 +94,12 @@ it('installs the inspected scoped release, never the unrelated unscoped registry
   const manager = { listBundles, inspect, installBundle }
   expect(findExtension([{ ...bundle, source: '^1.0.0', update: 'registry' }], name)).toBeUndefined()
   expect(extensions).toContain('dsh-goal-plus')
+  expect(extensions).toContain('dsh-style-plus')
   expect(publishedPackageName('dsh-goal-plus')).toBe('@harness-together/goal-plus')
+  expect(publishedPackageName('dsh-style-plus')).toBe('@harness-together/style-plus')
   expect(findExtension([{ name: 'dsh-goal-plus', enabled: true, version: '0.1.1', source: 'link:/dev/goal-plus' }], 'dsh-goal-plus')?.name).toBe('dsh-goal-plus')
+  expect(findExtension([{ name: 'dsh-style-plus', enabled: true, version: '0.20.0', source: 'link:/dev/style-plus' }], 'dsh-style-plus')?.name).toBe('dsh-style-plus')
+  expect(findExtension([{ name: '@harness-together/style-plus', enabled: true, version: '0.20.0', source: '0.20.0', update: 'registry' }], 'dsh-style-plus')?.name).toBe('@harness-together/style-plus')
   expect(findExtension([{ name: '@harness-together/goal-plus', enabled: true, version: '0.1.1', source: '0.1.1', update: 'registry' }], 'dsh-goal-plus')?.name).toBe('@harness-together/goal-plus')
   const plan = await inspectPublished(manager, name, new AbortController().signal)
   expect(installBundle).not.toHaveBeenCalled()

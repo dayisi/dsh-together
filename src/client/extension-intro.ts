@@ -234,6 +234,52 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
         },
       ],
     },
+    'dsh-style-plus': {
+      tagline: '为 DSH 与 Together 打造的全局材质、精选色卡、星轨动态画布与模块化起始页',
+      summary: '全方位升级 DeepSeek Harness 界面美学与桌面操作体验：提供**悬浮层级 / 经典平铺**双窗口架构、**经典实底 / 磨砂玻璃 / 液态玻璃**三种全局材质、7 套精选色卡（含 **Together 专属星轨主题**）、Bento 模块化起始页看板、左下角事件提醒器以及输入框互动伙伴（小鸽子 / 小鲸鱼 Deepy）。',
+      badges: ['磨砂 / 液态玻璃材质', 'Together 星轨联动', 'Bento 模块化起始页', '事件提醒与桌面伙伴'],
+      blocks: [
+        { kind: 'heading', text: '核心特性' },
+        {
+          kind: 'highlights',
+          items: [
+            {
+              title: '三档全局材质与悬浮层级布局',
+              description: '一键切换实底、磨砂玻璃与液态玻璃，统一覆盖对话区、侧栏、输入框与弹窗；悬浮层级布局分离左侧图标导航轨与圆角阅读舞台，支持长对话 O(1) GPU 合成不掉帧。',
+            },
+            {
+              title: 'Together 专属配色与多引擎实时光晕',
+              description: '检测到 **Harness Together** 时自动激活 Together 靛紫星轨主题与动态星座画布，起始页徽标与环境光晕随当前切换的引擎（DSH / Codex / Claude 等）实时变换。',
+            },
+            {
+              title: 'Bento 模块化起始页与全局全文搜索',
+              description: '起始页集成 30 天 Token 热力图、本币/美元费用折算、多引擎模型占比与近期对话卡片；增强搜索面板支持中文句内聊天正文检索。',
+            },
+            {
+              title: '左侧轨事件提醒器与桌面互动伙伴',
+              description: '左下角铃铛徽标集中汇总后台未读完成对话与待确认交互（自动过滤内部子代理噪音），并向第三方插件开放提醒 API；输入框伙伴随思考、工具执行与音乐歌词实时互动。',
+            },
+          ],
+        },
+        { kind: 'heading', text: '常用设置分区' },
+        {
+          kind: 'table',
+          headers: ['设置页签', '可定制内容'],
+          rows: [
+            ['`主题 (Theme)`', '界面架构布局（悬浮层级 / 经典平铺）、7 套精选色卡与自定义四色、全局材质（实底 / 磨砂 / 液态）、动态背景与桌面伙伴。'],
+            ['`起始页 (Home)`', 'Bento 看板模板、用量热力图币种与自定义单价、近期工作快捷 `@` 引用。'],
+            ['`侧栏与主窗口`', '四种侧栏顶栏布局、右侧栏记忆宽度、最近会话保活、过程组单列折叠卡片与顶部标签条自动显隐。'],
+            ['`动效与通用`', '等待行极光流彩、平滑滚动跟随、工作区状态点与隐藏、复制完整 Markdown 对话及窗口位置记忆。'],
+          ],
+        },
+        {
+          kind: 'callout',
+          tone: 'tip',
+          title: '原位设置与无侵入回退',
+          text: '安装并启用 `@harness-together/style-plus` 后，可直接在「扩展功能 → 外观风格 → 设置」中原位实时预览并调整所有选项；配色与字体均可独立切回「跟随宿主」，停用插件后不留任何配置污染。',
+        },
+      ],
+    },
   },
   en: {
     'dsh-orbit': {
@@ -442,6 +488,52 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
           tone: 'tip',
           title: 'Coexistence with native `/goal` & automatic tool injection',
           text: 'Goal Plus stores snapshots separately and never alters native `/goal` state. Use one active goal mode per session; arming native `/goal` safely disarms Goal Plus while preserving your draft. Once enabled, Goal Plus automatically registers its tools into Together’s always-available bridge so external Harnesses and verifiers can invoke them immediately.',
+        },
+      ],
+    },
+    'dsh-style-plus': {
+      tagline: 'Frosted & liquid glass materials, curated palettes, dynamic Together constellations, and modular Bento home',
+      summary: 'Refines the visual architecture and desktop ergonomics of DeepSeek Harness: **Layered / Classic** window frames, **Solid / Frosted glass / Liquid glass** global materials, 7 curated colour cards (including the **Together constellation suite**), a modular Bento start-page dashboard, left-rail event reminders, and interactive composer mascots (**Little Dove** & **Deepy**).',
+      badges: ['Frosted & Liquid Glass', 'Together Constellation Sync', 'Bento Start Dashboard', 'Rail Reminders & Mascots'],
+      blocks: [
+        { kind: 'heading', text: 'Key capabilities' },
+        {
+          kind: 'highlights',
+          items: [
+            {
+              title: 'Global glass materials & layered frame',
+              description: 'Switch between Solid, Frosted glass, and Liquid glass across conversations, sidebars, composer, and menus with O(1) viewport backdrop compositing for smooth long-thread scrolling.',
+            },
+            {
+              title: 'Automatic Together visual suite',
+              description: 'Detects **Harness Together** automatically to activate the indigo-violet Together palette, orbital constellation canvas, and live hero marks/ambient tints synced with your active engine.',
+            },
+            {
+              title: 'Bento dashboard & full-text chat search',
+              description: 'Start page cards surface 30-day token heatmaps, CNY/USD cost estimates, cross-harness model shares, and one-click `@` session references, alongside substring message-content search.',
+            },
+            {
+              title: 'Left-rail reminders & live companions',
+              description: 'A compact bell badge above the account icon aggregates unread completed chats and pending interactions (filtering out internal subagents), paired with reactive composer mascots.',
+            },
+          ],
+        },
+        { kind: 'heading', text: 'Settings overview' },
+        {
+          kind: 'table',
+          headers: ['Tab', 'What you can customize'],
+          rows: [
+            ['`Theme`', 'Window layout (Layered / Classic), 7 colour cards + custom 4-seed palette, global material (Solid / Frosted / Liquid), dynamic scenes, and mascot choice.'],
+            ['`Home`', 'Bento dashboard templates, billing currency & custom rate rows, and recent-work quick references.'],
+            ['`Sidebar & Window`', '4 sidebar header layouts, remembered right-sidebar width, recent-session retention, single-column process folding, and auto-hiding view tabs.'],
+            ['`Motion & General`', 'Running-line aurora/relay animations, smooth scroll follow, workspace status dots, full-thread Markdown copy, and window bounds memory.'],
+          ],
+        },
+        {
+          kind: 'callout',
+          tone: 'tip',
+          title: 'Inline configuration & clean host fallback',
+          text: 'Once `@harness-together/style-plus` is enabled, open **Extensions → Style Plus → Settings** to preview every visual option live. Colours and typography can follow the host independently at any time.',
         },
       ],
     },

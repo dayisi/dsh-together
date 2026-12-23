@@ -12,6 +12,7 @@
   <strong>简体中文</strong> ·
   <a href="README.en.md">English</a> ·
   <a href="#news">最新动态</a> ·
+  <a href="#extensions">扩展功能</a> ·
   <a href="https://shkzhang.github.io/dsh-together/">项目官网</a> ·
   <a href="docs/README.zh.md">完整文档</a> ·
   <a href="https://github.com/shkzhang/dsh-together/issues/new/choose">反馈与求助</a>
@@ -45,12 +46,22 @@
   <tr>
     <td width="64%" valign="top">
       <details open>
+        <summary><strong>2026-12-23 · <a href="https://github.com/shkzhang/dsh-together/releases/tag/v0.1.24"><code>v0.1.24</code></a> · 扩展功能上新「外观风格（Style Plus）」</strong></summary>
+        <p>在<strong>设置 → 智能体引擎 → 扩展功能</strong>中即可一键安装并启用<a href="https://www.npmjs.com/package/@harness-together/style-plus"><strong>外观风格（Style Plus）</strong></a>，全方位升级 DSH 与 Together 的视觉层次和桌面交互体验：</p>
+        <ul>
+          <li><strong>悬浮层级与三档全局材质</strong>：支持<strong>悬浮层级 / 经典平铺</strong>双架构，一键切换<strong>经典实底 / 磨砂玻璃 / 液态玻璃</strong>，并增强浅色与深色模式下的用户消息气泡层次对比度。</li>
+          <li><strong>Together 星轨专属联动</strong>：检测到 Together 时自动激活星辉配色、动态星轨画布与跨引擎环境色光晕联动。</li>
+          <li><strong>Bento 起始页、事件提醒与桌面伙伴</strong>：模块化起始页汇聚 30 天 Token 热力图与近期工作；左下角事件提醒器自动过滤内部子代理噪音；输入框上方可选<strong>小鸽子</strong>或 <strong>Deepy</strong> 实时互动，并支持在扩展页内原位调整全部设置。</li>
+        </ul>
+      </details>
+      <hr />
+      <details open>
         <summary><strong>2026-12-18 · <a href="https://github.com/shkzhang/dsh-together/releases/tag/v0.1.20"><code>v0.1.20</code></a> · 接入 Kimi Code，模型信息更丰富</strong></summary>
         <p>现在可以在同一条对话里切换到 <strong>Kimi Code</strong> 继续工作。选模型时，还能查看上下文长度、支持的输入类型和可选的思考强度。</p>
         <p>手动修改引擎路径后，点击「检测并刷新」即可使用新路径，无需重启。</p>
       </details>
       <hr />
-      <details open>
+      <details>
         <summary><strong>2026-12-18 · <a href="https://github.com/shkzhang/dsh-together/releases/tag/v0.1.19"><code>v0.1.19</code></a> · 新增「智能界面」与「快速接入」</strong></summary>
         <p>在<strong>设置 → 智能体引擎 → 扩展功能</strong>中启用<a href="https://www.npmjs.com/package/@harness-together/intelligent-ui"><strong>智能界面</strong></a>，就能直接在回答里操作图表。试试这样问：</p>
         <blockquote><p>每月预算 1 万元，固定开支占 40%。请用环形图展示预算分配，给我一个滑块调整储蓄比例，实时显示还剩多少钱可以自由支配。</p></blockquote>
@@ -81,14 +92,14 @@
       </details>
     </td>
     <td width="36%" valign="top" align="center">
+      <img src="assets/news-style-plus.png" alt="外观风格（Style Plus）实机界面：悬浮层级架构、液态玻璃材质、Together 星轨动态画布、Bento 起始页看板与小鸽子互动伙伴" width="100%" />
+      <p align="center"><sub><strong>「外观风格」实机界面预览</strong><br />悬浮层级 + 液态玻璃 + Together 星轨画布与小鸽子伙伴</sub></p>
+      <br />
       <img src="assets/news-intelligent-ui-zh.png" alt="智能界面预算分配示例：月预算 1 万元，固定开支 40%，储蓄 35%，可自由支配 2500 元" width="100%" />
       <p align="center"><sub><strong>智能界面 · 预算分配</strong><br />在扩展示例中拖动滑块，查看可支配金额如何变化</sub></p>
       <br />
       <img src="assets/news-goal-plus.png" alt="增强目标（Goal Plus）扩展富文本图文介绍预览：后台任务自动让位与独立停止条件验收助手" width="100%" />
       <p align="center"><sub><strong>「增强目标」与扩展图文介绍预览</strong><br />后台任务让位 + 跨 Harness 独立验收助手</sub></p>
-      <br />
-      <img src="assets/news-side-chat.png" alt="侧边对话（Side Chat）扩展界面预览：在主对话旁伴随式讨论想法与拆解计划" width="100%" />
-      <p align="center"><sub><strong>「侧边对话」扩展预览</strong><br />伴随主对话随时讨论想法、拆解问题与规划下一步</sub></p>
     </td>
   </tr>
 </table>
@@ -253,6 +264,111 @@ dsh plugin --profile web add dsh-harness-together
 在空闲会话中，首次打开菜单就可以读取 Claude Code 或 ACP 引擎的工作区指令，无需先发消息。读取目录不会向模型发送提示词。引擎未上报目录时不猜测指令；已知的终端专用指令和名称冲突项不显示。
 
 **Skills** 始终保留 DSH 宿主技能；若外部引擎上报了同名技能，会自动过滤各引擎重复项，仅保留 DSH 技能，同时保留该引擎独有的技能。Codex 按当前账号和工作区读取可用技能；选中后只在草稿中填入 `$技能名 `，补充要求后再发送。没有可用技能时不显示该组。
+
+---
+
+<a id="extensions"></a>
+
+## 🧩 扩展功能生态
+
+打开 **设置 → 智能体引擎 → 扩展功能**，即可浏览 Together 官方精选的伴侣扩展、查看交互式图文介绍，并支持**一键安装、按需启停、版本更新与原位设置**。所有扩展均作为独立插件按需加载，不增加核心运行时开销。
+
+### 1. 外观风格（Style Plus） · [`@harness-together/style-plus`](https://www.npmjs.com/package/@harness-together/style-plus)
+
+为 DeepSeek Harness 与 Together 打造的全局视觉架构与桌面效率套件：支持**悬浮层级 / 经典平铺**双布局、**经典实底 / 磨砂玻璃 / 液态玻璃**三档全局材质、7 套精选色卡（含 **Together 星轨联动套装**，环境色光晕随当前活跃引擎自动流转）、**Bento 模块化起始页看板**（Token 热力图、多引擎用量统计与近期会话）、**左下角事件提醒器**（汇总后台完成与待处理提醒，自动过滤内部子代理会话）以及栖息在输入框上方的桌面伙伴（**小鸽子**与 **Deepy**）。
+
+<table>
+  <tr>
+    <td width="34%" valign="top">
+      <img src="assets/news-style-plus.png" alt="外观风格浅色实机预览：悬浮层级、Bento 起始页看板、Together 星轨画布与小鸽子伙伴" width="100%" />
+      <p align="center"><strong>浅色模式 · Bento 看板与星轨联动</strong><br /><sub>模块化用量热力图、Together 联动卡片与小鸽子桌面伙伴。</sub></p>
+    </td>
+    <td width="34%" valign="top">
+      <img src="assets/ext-style-plus-dark.png" alt="外观风格深色实机预览：液态玻璃对话区、高对比度消息气泡与多引擎选择器" width="100%" />
+      <p align="center"><strong>深色模式 · 液态玻璃对话舞台</strong><br /><sub>O(1) 视口合成长对话流畅滚动，清晰呈现高对比度用户消息气泡。</sub></p>
+    </td>
+    <td width="32%" valign="top">
+      <img src="assets/ext-style-plus-overview.png" alt="Together 扩展功能中的外观风格图文介绍与原位设置入口" width="100%" />
+      <p align="center"><strong>扩展中心详情与原位配置</strong><br /><sub>在 Together 扩展页一键安装并直接打开内嵌外观设置。</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 2. 智能界面（Intelligent UI） · [`@harness-together/intelligent-ui`](https://www.npmjs.com/package/@harness-together/intelligent-ui)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>让智能体直接在对话回复中渲染<strong>可交互图表、动态仪表盘、SVG 示意图与模拟器控件</strong>，阅读内联可视化无需额外配置模型：</p>
+      <ul>
+        <li>支持 <strong>SVG、OpenUI 与交互式 HTML 组件</strong>内联渲染与全屏放大查看。</li>
+        <li>启用后自动通过 Together 向外置引擎（Codex、Claude Code 等）共享绘图提示词、语法校验、实时预览与作品保存工具。</li>
+        <li>可选开启「自动补图」，为纯文本回答按需补充可视化界面。</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/news-intelligent-ui-zh.png" alt="智能界面交互式预算分配环形图与实时储蓄滑块控件" width="100%" />
+      <p align="center"><sub><strong>回答内直接交互</strong> · 拖动滑块即可实时重算环形图与可支配预算</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 3. 侧边对话（Side Chat） · [`@harness-together/side-chat`](https://www.npmjs.com/package/@harness-together/side-chat)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>在 DSH 官方右侧栏挂载与当前主会话关联的<strong>独立伴随对话线程</strong>，主对话跑长任务时也能随时在旁边深挖细节、拆解方案：</p>
+      <ul>
+        <li>展开即自动提炼主会话进展，生成 <strong>AI 进度简报</strong>与可一键点选的追问建议卡片。</li>
+        <li>内置 <code>main_session_records</code> 工具按需懒加载主对话片段，无需手动复制冗长上下文。</li>
+        <li>基于标准 DSH 会话构建，原生支持 Together 跨引擎模型切换与多条侧边线程管理。</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/news-side-chat.png" alt="侧边对话右侧栏界面：关联主对话的 AI 欢迎简报与一键追问卡片" width="84%" />
+      <p align="center"><sub><strong>伴随式右侧栏线程</strong> · 不打断主工作流，随时核查风险与规划下一步</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 4. 增强目标（Goal Plus） · [`@harness-together/goal-plus`](https://www.npmjs.com/package/@harness-together/goal-plus)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>在原生 <code>/goal</code> 之外提供面向长周期自主任务的<strong>增强目标模式（<code>/goal-plus</code> 或 <code>/增强目标</code>）</strong>，真正做到「后台任务等得稳、验收通过再收尾」：</p>
+      <ul>
+        <li><strong>后台任务自动让位</strong>：检测到同会话有运行中的后台任务时自动挂起等待，且默认不消耗续跑轮次。</li>
+        <li><strong>跨引擎独立验收助手</strong>：可指定任意 DSH 模型或 Together 外置引擎（如 Codex、Claude Code）担任隐藏验收裁判，对照停止条件逐项核查，未达标自动唤醒主代理继续修复。</li>
+        <li><strong>独立输入框控制栏</strong>：可视化编辑多行目标与停止条件，一键暂停、手动触发验收或查看隐藏验收日志。</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/news-goal-plus.png" alt="增强目标（Goal Plus）控制栏与独立停止条件验收预览" width="92%" />
+      <p align="center"><sub><strong>独立目标控制栏</strong> · 后台任务智能让位 + 跨 Harness 隐藏验收裁判</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 5. 智能标题（Smart Titles） · [`@harness-together/smart-titles`](https://www.npmjs.com/package/@harness-together/smart-titles)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>接管会话标题生成流程，在<strong>单次轻量辅助模型调用</strong>中一步产出精炼标题、可检索摘要与单色侧栏图标：</p>
+      <ul>
+        <li><strong>一次请求三合一</strong>：同步生成会话标题、搜索描述以及经过安全清洗、自动适配明暗主题的 <code>24×24</code> 单色 SVG 图标（图标支持随时开关）。</li>
+        <li><strong>重命名三视角候选</strong>：打开会话重命名弹窗时，自动围绕「主题范围 / 核心焦点 / 结论要点」提供 3 个候选标题与图标预览。</li>
+        <li><strong>无缝覆盖外置引擎</strong>：自动监听 Codex、Claude Code、ZCode 等外置 Harness 的投影回复并补全标题与图标。</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/ext-smart-titles.png" alt="智能标题（Smart Titles）单次请求生成标题、搜索摘要与单色 SVG 侧栏图标预览" width="92%" />
+      <p align="center"><sub><strong>标题 + 摘要 + 单色图标一步到位</strong> · 兼容全部外置 Harness 会话</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 

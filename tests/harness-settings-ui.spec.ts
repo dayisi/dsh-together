@@ -2485,8 +2485,9 @@ describe('Harness settings interactions', () => {
 
     // Open Goal Plus rich-text introduction
     const introButtons = [...panel.querySelectorAll<HTMLButtonElement>('button')].filter(b => b.textContent === '介绍')
-    expect(introButtons).toHaveLength(4)
+    expect(introButtons).toHaveLength(5)
     expect(panel.textContent).toContain('智能界面')
+    expect(panel.textContent).toContain('外观风格')
     await click(introButtons[2]!)
     const introView = panel.querySelector<HTMLElement>('[data-extension-intro="dsh-goal-plus"]')
     expect(introView).not.toBeNull()

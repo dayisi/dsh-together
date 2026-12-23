@@ -120,6 +120,12 @@ describe('ExtensionsPanel curated list and rich-text introductions', () => {
     await click(overviewButtons('介绍').get('dsh-side-chat')!)
     expect(container.querySelector('[data-extension-intro="dsh-side-chat"] svg[role="img"]')).not.toBeNull()
     expect(container.textContent).toContain('main_session_records')
+
+    await click(container.querySelector<HTMLButtonElement>('button[aria-label="返回扩展列表"]')!)
+    expect(container.textContent).toContain('外观风格')
+    await click(overviewButtons('介绍').get('dsh-style-plus')!)
+    expect(container.querySelector('[data-extension-intro="dsh-style-plus"] svg[role="img"]')).not.toBeNull()
+    expect(container.textContent).toContain('磨砂玻璃')
   })
 
   it('localizes the gallery and keeps each simulation interactive when enlarged', async () => {

@@ -12,6 +12,7 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
   <a href="README.md">简体中文</a> ·
   <strong>English</strong> ·
   <a href="#news">News</a> ·
+  <a href="#extensions">Extensions</a> ·
   <a href="https://shkzhang.github.io/dsh-together/en.html">Website</a> ·
   <a href="docs/README.md">Full Docs</a> ·
   <a href="https://github.com/shkzhang/dsh-together/issues/new/choose">Feedback &amp; help</a>
@@ -45,12 +46,22 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
   <tr>
     <td width="64%" valign="top">
       <details open>
+        <summary><strong>2026-12-23 · <a href="https://github.com/shkzhang/dsh-together/releases/tag/v0.1.24"><code>v0.1.24</code></a> · New Extension: Style Plus</strong></summary>
+        <p>Install and enable <a href="https://www.npmjs.com/package/@harness-together/style-plus"><strong>Style Plus</strong></a> in one click under <strong>Settings → Agent Engine → Extensions</strong> to upgrade visual hierarchy and desktop ergonomics across DSH and Together:</p>
+        <ul>
+          <li><strong>Layered Frame &amp; Global Glass Materials</strong>: Switch between <strong>Layered</strong> and <strong>Classic</strong> frames and apply <strong>Solid</strong>, <strong>Frosted glass</strong>, or <strong>Liquid glass</strong> materials with crisper user-bubble contrast in both light and dark modes.</li>
+          <li><strong>Together Constellation Sync</strong>: Automatically activates the Together Prism palette, orbital constellation canvas, and active-engine ambient glow whenever Together is enabled.</li>
+          <li><strong>Bento Start Page, Rail Reminders &amp; Mascots</strong>: Modular start-page widgets display 30-day token heatmaps and recent threads; left-rail reminders filter out internal subagent noise; interactive <strong>Little Dove</strong> and <strong>Deepy</strong> companions perch on the composer, with full inline settings inside Extensions.</li>
+        </ul>
+      </details>
+      <hr />
+      <details open>
         <summary><strong>2026-12-18 · <a href="https://github.com/shkzhang/dsh-together/releases/tag/v0.1.20"><code>v0.1.20</code></a> · Kimi Code and richer model details</strong></summary>
         <p>Switch to <strong>Kimi Code</strong> without leaving your conversation. The model picker now shows context length, supported input types and available reasoning effort levels.</p>
         <p>After editing an engine path, select <strong>Detect and refresh</strong> to use the new path without restarting.</p>
       </details>
       <hr />
-      <details open>
+      <details>
         <summary><strong>2026-12-18 · <a href="https://github.com/shkzhang/dsh-together/releases/tag/v0.1.19"><code>v0.1.19</code></a> · Introducing Intelligent UI and Quick setup</strong></summary>
         <p>Enable <a href="https://www.npmjs.com/package/@harness-together/intelligent-ui"><strong>Intelligent UI</strong></a> under <strong>Settings → Agent Engine → Extensions</strong> to interact with charts right in the conversation. Try asking:</p>
         <blockquote><p>My monthly budget is ¥10,000 and fixed costs take 40%. Show the breakdown in a donut chart. Give me a slider to adjust my savings rate and show how much I have left to spend as I move it.</p></blockquote>
@@ -81,14 +92,14 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
       </details>
     </td>
     <td width="36%" valign="top" align="center">
+      <img src="assets/news-style-plus.png" alt="Style Plus live interface: Layered layout, Liquid glass material, Together orbital constellation canvas, Bento start-page dashboard, and Little Dove mascot" width="100%" />
+      <p align="center"><sub><strong>Style Plus Live Interface</strong><br />Layered frame + Liquid glass + Together constellations &amp; Little Dove</sub></p>
+      <br />
       <img src="assets/news-intelligent-ui-en.png" alt="Intelligent UI budget example: ¥10,000 per month, 40% fixed costs, 35% savings and ¥2,500 left to spend" width="100%" />
       <p align="center"><sub><strong>Intelligent UI · Budget</strong><br />Move the slider in the extension preview to see how savings affect spending.</sub></p>
       <br />
       <img src="assets/news-goal-plus.png" alt="Goal Plus rich-text overview preview inside DSH Together Extensions tab" width="100%" />
       <p align="center"><sub><strong>Goal Plus &amp; Rich Extension Overview</strong><br />Job-aware yielding + cross-Harness independent verifier</sub></p>
-      <br />
-      <img src="assets/news-side-chat.png" alt="Side Chat extension preview: a companion conversation alongside the main thread" width="100%" />
-      <p align="center"><sub><strong>Side Chat Extension Preview</strong><br />Brainstorm, break down tasks, and plan next steps beside your main thread</sub></p>
     </td>
   </tr>
 </table>
@@ -253,6 +264,111 @@ External engines start a fresh thread **on your next message** without deleting 
 In an idle conversation, opening the menu can load workspace commands from Claude Code or an ACP engine before your first message. Discovery sends no prompt to a model. Together does not guess missing commands and omits known terminal-only commands and conflicting names.
 
 **Skills** always keeps host DSH skills. When an external engine reports a skill with the same name, Together filters out the duplicate harness copy and keeps the DSH skill while retaining engine-specific skills. Codex lists skills for the current account and workspace. Selecting one inserts `$skill-name ` into the draft. Add instructions and send when ready. The group is hidden when no skills are available.
+
+---
+
+<a id="extensions"></a>
+
+## 🧩 Curated Extensions
+
+Open **Settings → Agent Engine → Extensions** to explore Together’s curated companion extensions with interactive illustrated guides, **one-click install, enable/disable toggles, updates, and inline settings**. Every extension installs on demand as a standalone bundle without adding overhead to the core runtime.
+
+### 1. Style Plus · [`@harness-together/style-plus`](https://www.npmjs.com/package/@harness-together/style-plus)
+
+A full visual-architecture and desktop-ergonomics suite built for DeepSeek Harness and Together: **Layered / Classic** window frames, **Solid / Frosted glass / Liquid glass** global materials, 7 curated palettes (including the **Together constellation suite** with active-engine ambient refraction), a modular **Bento start-page dashboard** (token heatmaps, cross-engine usage roll-ups, and recent threads), **left-rail event reminders** (surfacing completed chats and pending prompts while filtering out internal subagents), and interactive composer companions (**Little Dove** and **Deepy**).
+
+<table>
+  <tr>
+    <td width="34%" valign="top">
+      <img src="assets/news-style-plus.png" alt="Style Plus light mode: Layered frame, Bento start-page dashboard, Together constellation backdrop, and Little Dove mascot" width="100%" />
+      <p align="center"><strong>Light Mode · Bento Home &amp; Orbits</strong><br /><sub>Token heatmaps, Together telemetry card, and Little Dove mascot.</sub></p>
+    </td>
+    <td width="34%" valign="top">
+      <img src="assets/ext-style-plus-dark.png" alt="Style Plus dark mode: Liquid glass conversation stage, high-contrast user bubble, and multi-engine picker" width="100%" />
+      <p align="center"><strong>Dark Mode · Liquid Glass Stage</strong><br /><sub>O(1) viewport compositing for long chats with crisp user-bubble contrast.</sub></p>
+    </td>
+    <td width="32%" valign="top">
+      <img src="assets/ext-style-plus-overview.png" alt="Style Plus rich overview and inline settings inside Together Extensions" width="100%" />
+      <p align="center"><strong>Extensions Hub &amp; Inline Settings</strong><br /><sub>Install in one click and tune every appearance option inline.</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 2. Intelligent UI · [`@harness-together/intelligent-ui`](https://www.npmjs.com/package/@harness-together/intelligent-ui)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>Render <strong>interactive charts, live calculators, SVG diagrams, and simulation controls</strong> right inside assistant replies without configuring an extra model for inline reading:</p>
+      <ul>
+        <li>Supports inline <strong>SVG, OpenUI, and interactive HTML widgets</strong> with one-click fullscreen inspection.</li>
+        <li>Automatically shares drawing instructions, syntax validation, live preview, and artifact tools with external harnesses (Codex, Claude Code, and more) through Together.</li>
+        <li>Optional auto-supplement mode generates visual widgets for plain-text answers on demand.</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/news-intelligent-ui-en.png" alt="Intelligent UI interactive budget donut chart and live savings slider" width="100%" />
+      <p align="center"><sub><strong>Interactive Replies</strong> · Drag sliders inside the answer to recalculate charts in real time</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 3. Side Chat · [`@harness-together/side-chat`](https://www.npmjs.com/package/@harness-together/side-chat)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>Mount an <strong>independent companion thread</strong> linked to your active conversation inside DSH’s official right sidebar — explore details or plan next steps while the main thread runs long tasks:</p>
+      <ul>
+        <li>Distills main-thread progress automatically into an <strong>AI welcome briefing</strong> with clickable follow-up chips.</li>
+        <li>Uses <code>main_session_records</code> to lazily fetch exact main-thread turns on demand instead of copying bulky transcripts.</li>
+        <li>Built on native DSH sessions with full support for Together engine switching and multiple side threads.</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/news-side-chat.png" alt="Side Chat right-sidebar thread with AI briefing and follow-up suggestion cards" width="84%" />
+      <p align="center"><sub><strong>Companion Right-Sidebar Thread</strong> · Brainstorm and inspect risks without interrupting main work</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 4. Goal Plus · [`@harness-together/goal-plus`](https://www.npmjs.com/package/@harness-together/goal-plus)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>An autonomous <strong>Goal Plus mode (<code>/goal-plus</code>)</strong> alongside native <code>/goal</code>, built for long-horizon tasks that wait cleanly on background jobs and verify completion criteria before finishing:</p>
+      <ul>
+        <li><strong>Background-Job Yielding</strong>: Holds automatically while same-session background jobs are running without consuming continuation rounds.</li>
+        <li><strong>Cross-Harness Stop-Condition Verifier</strong>: Pick any DSH model or Together external harness (Codex, Claude Code, ZCode) as an independent hidden judge that checks stop conditions and wakes the main agent with actionable feedback if checks fail.</li>
+        <li><strong>Dedicated Composer Dock</strong>: Edit multi-line goals and stop conditions, pause/resume, trigger manual verification, or open verifier logs in one click.</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/news-goal-plus.png" alt="Goal Plus composer dock and independent stop-condition verifier overview" width="92%" />
+      <p align="center"><sub><strong>Dedicated Goal Dock</strong> · Job-aware yielding + cross-Harness independent verifier</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 5. Smart Titles · [`@harness-together/smart-titles`](https://www.npmjs.com/package/@harness-together/smart-titles)
+
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <p>Upgrade session title generation to produce a concise title, searchable summary, and monochrome sidebar icon in a <strong>single lightweight auxiliary LLM request</strong>:</p>
+      <ul>
+        <li><strong>3-in-1 Single Call</strong>: Generates title, searchable description, and a sanitized theme-adaptive <code>24×24</code> monochrome SVG icon (toggleable anytime).</li>
+        <li><strong>3-Angle Rename Suggestions</strong>: Opening the rename dialog suggests three distinct candidates (topic, focus, takeaway) with icon previews and one-click apply.</li>
+        <li><strong>External Harness Coverage</strong>: Automatically watches projected turns from Codex, Claude Code, ZCode, and other external engines to populate titles and icons.</li>
+      </ul>
+    </td>
+    <td width="54%" valign="top" align="center">
+      <img src="assets/ext-smart-titles.png" alt="Smart Titles single-call title, searchable summary, and monochrome SVG sidebar icon overview" width="92%" />
+      <p align="center"><sub><strong>Title + Summary + Monochrome Icon in One Call</strong> · Seamless across external Harnesses</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 

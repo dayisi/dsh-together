@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { PLUGIN_PACKAGE_NAME, pluginReleaseSchema, pluginUpdateState } from '../plugin-update-contract.ts'
 import type { ExtensionSettingsSource, TogetherExtensionSettingsOwnerProps } from './extension-settings-contract.ts'
 
-export const extensions = ['dsh-orbit', 'dsh-side-chat', 'dsh-smart-titles', 'dsh-goal-plus', 'dsh-intelligent-ui'] as const
+export const extensions = ['dsh-orbit', 'dsh-side-chat', 'dsh-smart-titles', 'dsh-goal-plus', 'dsh-intelligent-ui', 'dsh-style-plus'] as const
 export type Extension = typeof extensions[number]
 type Reply<T> = Promise<{ ok: true; value: T } | { ok: false; error: { message: string } }>
 const published = {
@@ -12,6 +12,7 @@ const published = {
   'dsh-smart-titles': '@harness-together/smart-titles',
   'dsh-goal-plus': '@harness-together/goal-plus',
   'dsh-intelligent-ui': '@harness-together/intelligent-ui',
+  'dsh-style-plus': '@harness-together/style-plus',
 } as const
 
 /** Return the published npm package name for a curated Harness Together extension. */
