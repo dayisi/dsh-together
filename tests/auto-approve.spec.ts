@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -8,16 +8,19 @@ import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-dee
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   APPROVAL_SYSTEM_PROMPT_EN, APPROVAL_SYSTEM_PROMPT_ZH,
-  AutoApproveReviewer, AutoApproveSettingsStore, DEFAULT_SYSTEM_PROMPT,
+  AutoApproveReviewer, AutoApproveSettingsStore, DEFAULT_SYSTEM_PROMPT, autoApproveAuditSink,
   parseAutoApproveSettings, parseAutoApproveVerdict, reviewEvidence, reviewSubjectAction,
   type AutoApproveReview, type AutoApproveSettings,
 } from '../src/auto-approve.ts'
+import { ApprovalHistory } from '../src/auto-approve-history.ts'
 import { bridgeReadRule } from '../src/readonly-approval.ts'
 import { testSession } from './harness.ts'
 
 const roots: string[] = []
+const readers: AutoApproveReviewer[] = []
 
 afterEach(async () => {
+  await Promise.all(readers.splice(0).map(reader => reader.dispose()))
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
@@ -89,6 +92,133 @@ function reviewerFor(
     now: () => 1_700_000_000_000,
   })
 }
+
+describe('approval audit history', () => {
+  async function fixture() {
+    const root = await mkdtemp(join(tmpdir(), 'together-history-'))
+    roots.push(root)
+    const path = join(root, 'audit.jsonl')
+    const audit = autoApproveAuditSink(path)
+    const stream = vi.fn(streamingLlm('{"decision":"deny","reason":"blocked"}').stream)
+    function open() {
+      const reviewer = new AutoApproveReviewer(host({ stream }), settingsStore({ denyList: ['blocked-tool'] }), {
+        autoApprovePresets: ['auto-approve'],
+        permissionDefaults: () => ({ sandbox: 'workspace-write', approval: 'ask' }),
+        presets: () => ({ current: () => 'auto-approve' }),
+        reviewCacheSessions: 1,
+        now: () => Date.UTC(2026, 11, 13),
+        audit,
+      }, path)
+      readers.push(reviewer)
+      return reviewer
+    }
+    return { path, audit, open, stream }
+  }
+
+  it('preserves byte offsets, incomplete appends and final verdicts across restarts', async () => {
+    const { path, open } = await fixture()
+    const line = JSON.stringify(priorReview({ callId: 'one', action: '中文'.repeat(48000) }))
+    const later = JSON.stringify(priorReview({ id: 'next', callId: 'two', startedAt: 2 }))
+    await writeFile(path, `not json\n${line}\n${JSON.stringify(priorReview({ callId: 'one', status: 'reviewing' }))}\n${later.slice(0, 30)}`)
+    const first = open()
+    expect(await first.listByCall('one')).toMatchObject([{ status: 'denied', action: '中文'.repeat(48000) }])
+    expect(await first.listByCall('two')).toEqual([])
+    await first.dispose()
+    await appendFile(path, later.slice(30))
+    const second = open()
+    expect(await second.list('review-evidence', 1)).toMatchObject([{ id: 'next' }])
+    await writeFile(path, '{}\n')
+    expect(await second.listByCall('one')).toEqual([])
+    await writeFile(`${path}.new`, `${later}\n`)
+    await rename(`${path}.new`, path)
+    expect(await second.listByCall('two')).toMatchObject([{ id: 'next' }])
+  })
+
+  it('limits each session, retains older call lookups and ranks exact actions across sessions', async () => {
+    const { path, open } = await fixture()
+    const records = Array.from({ length: 55 }, (_, i) => priorReview({ id: `${i}`, callId: `call-${i}`, action: 'exact', startedAt: i + 1 }))
+    records.push(priorReview({ sessionId: 'other', action: 'exact', startedAt: 40 }))
+    await writeFile(path, records.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const reader = open()
+    const [all, filtered] = await Promise.all([reader.list('review-evidence'), reader.list('review-evidence', 54)])
+    expect(all).toHaveLength(50)
+    expect(all[0]?.id).toBe('5')
+    expect(filtered).toMatchObject([{ id: '54' }])
+    expect(await reader.listByCall('call-0')).toMatchObject([{ id: '0' }])
+    expect(await reader.listByAction('exact')).toMatchObject([{ id: '54' }])
+    expect(await reader.listByAction('exac')).toEqual([])
+  })
+
+  it('keeps the original log intact and appends both phases to the UTC start month', async () => {
+    const { path, audit, open } = await fixture()
+    const original = `${JSON.stringify(priorReview())}\n`
+    await writeFile(path, original)
+    const startedAt = Date.UTC(2026, 10, 30, 23, 59, 59)
+    const november = priorReview({ id: 'nov', callId: 'nov', startedAt, settledAt: startedAt + 5000 })
+    void audit({ ...november, status: 'reviewing' })
+    void audit(november)
+    void audit(priorReview({ id: 'dec', startedAt: startedAt + 6000 }))
+    await audit.flush()
+    expect(await readFile(path, 'utf8')).toBe(original)
+    const segment = `${path}.d/2026-11.jsonl`
+    expect((await readFile(segment, 'utf8')).trim().split('\n').map(line => JSON.parse(line).status)).toEqual(['reviewing', 'denied'])
+    const reader = open()
+    expect((await reader.list('review-evidence')).map(r => r.id)).toEqual(['prior', 'nov', 'dec'])
+    await rm(segment)
+    expect(await reader.listByCall('nov')).toEqual([])
+  })
+
+  it('merges live decisions during a read and waits for writes after eviction', async () => {
+    const { path, open, stream } = await fixture()
+    const session = testSession('/tmp/federated-review', 'review-evidence')
+    await writeFile(path, `${JSON.stringify(priorReview({ sessionId: String(session.id) }))}\n`)
+    const reader = open()
+    const request = { session, toolName: 'blocked-tool', callId: 'live', action: 'exact-action' }
+    const loading = reader.list(String(session.id))
+    expect(await reader.decide(request)).toBe('deny')
+    expect((await loading).map(r => r.status)).toEqual(['denied', 'denied'])
+    await reader.decide({ ...request, session: testSession('/tmp/federated-review', 'other'), callId: 'other', action: 'other' })
+    expect(await reader.listByCall('live')).toMatchObject([{ status: 'denied' }])
+    expect(await reader.listByAction('exact-action')).toMatchObject([{ callId: 'live' }])
+    expect(stream).not.toHaveBeenCalled()
+    await rm(`${path}.d/2026-12.jsonl`)
+    expect(await reader.listByCall('live')).toEqual([])
+    expect(await reader.listByAction('exact-action')).toEqual([])
+  })
+
+  it('recovers only same-session model evidence without relying on a UI poll or a healthy disk index', async () => {
+    const { path, open, stream, audit } = await fixture()
+    const session = testSession('/tmp/federated-review', 'model-history')
+    await mkdir(`${path}.d`)
+    await writeFile(`${path}.d/offsets-v1.sqlite`, 'broken cache')
+    await writeFile(path, [priorReview({ sessionId: String(session.id), rationale: 'local reason' }),
+      priorReview({ sessionId: 'other', rationale: 'foreign reason' })].map(r => JSON.stringify(r)).join('\n'))
+    const reader = open()
+    expect(await reader.decide({ session, toolName: 'bash' })).toBe('deny')
+    expect(JSON.stringify(stream.mock.calls)).toContain('local reason')
+    expect(JSON.stringify(stream.mock.calls)).not.toContain('foreign reason')
+    await audit.flush()
+  })
+
+  it('retries a failed read instead of caching an empty session', async () => {
+    const { path, open } = await fixture()
+    await mkdir(path)
+    const reader = open()
+    expect(await reader.list('review-evidence')).toEqual([])
+    await rm(path, { recursive: true })
+    await writeFile(path, JSON.stringify(priorReview()))
+    expect(await reader.list('review-evidence')).toMatchObject([{ id: 'prior' }])
+  })
+
+  it('settles outstanding lookups and stops reading on disposal', async () => {
+    const { path } = await fixture()
+    const history = new ApprovalHistory(path, vi.fn())
+    const pending = history.read('session', 'test', 50)
+    await history.dispose()
+    await expect(pending).resolves.toBeUndefined()
+    await expect(history.read('call', 'test', 1)).resolves.toBeUndefined()
+  })
+})
 
 describe('parseAutoApproveSettings', () => {
   it('fills every missing field from the documented defaults', () => {
@@ -273,7 +403,7 @@ describe('AutoApproveReviewer', () => {
       action: '{"url":"https://example.com"}',
       status: 'approved',
     })
-    expect(reviewer.listByCall('gate-call-1')).toMatchObject([{ status: 'approved' }])
+    expect(await reviewer.listByCall('gate-call-1')).toMatchObject([{ status: 'approved' }])
   })
 
   it('defaults to identified DSH knowledge reads, not writes or names mentioned by other tools', async () => {
@@ -314,7 +444,7 @@ describe('AutoApproveReviewer', () => {
     expect(await reviewer.authorize({
       session, toolName: 'fixture_custom', dshTool: true, requireExactToolGrant: true,
     })).toMatchObject({ decision: 'ask', reason: expect.stringContaining('llm service is unavailable') })
-    expect(reviewer.list(String(session.id))).toEqual([
+    expect(await reviewer.list(String(session.id))).toEqual([
       expect.objectContaining({ status: 'escalated', source: 'human' }),
     ])
   })
@@ -333,7 +463,7 @@ describe('AutoApproveReviewer', () => {
 
     await expect(reviewer.decide({ session, toolName: 'bash', callId: 'call-1' })).resolves.toBe('deny')
     expect(llm.stream).not.toHaveBeenCalled()
-    expect(reviewer.list(String(session.id))).toMatchObject([
+    expect(await reviewer.list(String(session.id))).toMatchObject([
       { status: 'denied', source: 'list', rationale: 'deny list matched "rm -rf"' },
     ])
   })
@@ -389,7 +519,7 @@ describe('AutoApproveReviewer', () => {
     const session = testSession('/tmp/federated-review', 'review-model')
 
     await expect(reviewer.decide({ session, toolName: 'bash' })).resolves.toBe('allow')
-    expect(reviewer.list(String(session.id))).toMatchObject([
+    expect(await reviewer.list(String(session.id))).toMatchObject([
       { status: 'approved', source: 'model', model: 'deepseek-v4.1-flash', rationale: 'writes inside the workspace', risk: 'low' },
     ])
   })
@@ -419,7 +549,7 @@ describe('AutoApproveReviewer', () => {
     const session = testSession('/tmp/federated-review', 'review-escalate')
 
     await expect(reviewer.decide({ session, toolName: 'bash' })).resolves.toBeUndefined()
-    expect(reviewer.list(String(session.id))).toMatchObject([{ status: 'escalated', source: 'human' }])
+    expect(await reviewer.list(String(session.id))).toMatchObject([{ status: 'escalated', source: 'human' }])
     expect(audit).toHaveLength(2)
   })
 
@@ -428,7 +558,7 @@ describe('AutoApproveReviewer', () => {
     const session = testSession('/tmp/federated-review', 'review-other-preset')
 
     await expect(reviewer.decide({ session, toolName: 'bash' })).resolves.toBeUndefined()
-    expect(reviewer.list(String(session.id))).toEqual([])
+    expect(await reviewer.list(String(session.id))).toEqual([])
   })
 
   it.each(['native-request', 'proactive'] as const)('applies rules before model eligibility under %s', async trigger => {
@@ -445,7 +575,7 @@ describe('AutoApproveReviewer', () => {
       expect(await reviewer.authorize({ session, toolName: 'codex.command_execution', action: 'listed-command restricted' })).toMatchObject({ decision: 'deny' })
       expect(await reviewer.authorize({ session, toolName: 'skill' })).toEqual({ decision: 'ask' })
       expect(stream).not.toHaveBeenCalled()
-      expect(reviewer.list(String(session.id))).toEqual(expect.arrayContaining([
+      expect(await reviewer.list(String(session.id))).toEqual(expect.arrayContaining([
         expect.objectContaining({ status: 'approved', source: 'list' }),
         expect.objectContaining({ status: 'denied', source: 'list' }),
       ]))
@@ -493,8 +623,9 @@ describe('AutoApproveReviewer', () => {
       presets: () => undefined,
     }, auditPath)
 
-    expect(reviewer.listByCall('native-call-1')).toMatchObject([{ status: 'denied', rationale: 'writes outside the workspace' }])
-    expect(reviewer.listByAction(record.action)).toMatchObject([{ id: 'review-1' }])
+    readers.push(reviewer)
+    expect(await reviewer.listByCall('native-call-1')).toMatchObject([{ status: 'denied', rationale: 'writes outside the workspace' }])
+    expect(await reviewer.listByAction(record.action)).toMatchObject([{ id: 'review-1' }])
   })
 })
 
@@ -519,7 +650,7 @@ describe('approval service failure policy', () => {
       const verdict = reviewer.authorize({ session, toolName: 'bash' })
       await vi.advanceTimersByTimeAsync(100)
       expect(await verdict).toEqual({ decision: onError, reason })
-      expect(reviewer.list(String(session.id))).toMatchObject([{ status, rationale: reason }])
+      expect(await reviewer.list(String(session.id))).toMatchObject([{ status, rationale: reason }])
       expect(stream).toHaveBeenCalledTimes(2)
     } finally {
       vi.useRealTimers()
@@ -532,7 +663,7 @@ describe('approval service failure policy', () => {
     const reviewer = reviewerFor(settingsStore({ onError }), { llm: { stream } })
     const reason = `Auto-approval service error: review endpoint unavailable: 503\n${guidance}`
     expect(await reviewer.authorize({ session, toolName: 'bash' })).toEqual({ decision: onError, reason })
-    expect(reviewer.list(String(session.id))).toMatchObject([{ status, rationale: reason }])
+    expect(await reviewer.list(String(session.id))).toMatchObject([{ status, rationale: reason }])
     expect(stream).toHaveBeenCalledTimes(2)
   })
 
@@ -554,7 +685,7 @@ describe('approval service failure policy', () => {
       expect(await verdict).toEqual({ decision: 'deny', reason: 'outside the workspace' })
       expect(stream).toHaveBeenCalledTimes(2)
       expect(stream.mock.calls[0]?.[0].signal).not.toBe(stream.mock.calls[1]?.[0].signal)
-      expect(reviewer.list(String(session.id))).toMatchObject([{ status: 'denied', source: 'model' }])
+      expect(await reviewer.list(String(session.id))).toMatchObject([{ status: 'denied', source: 'model' }])
     } finally {
       vi.useRealTimers()
     }
@@ -586,7 +717,7 @@ describe('approval service failure policy', () => {
     const session = testSession('/tmp/federated-review', 'reasoning')
     expect(await reviewer.authorize({ session, toolName: 'codex.mcpToolCall' }))
       .toEqual({ decision: 'deny', reason: `Auto-approval service error: the reviewer returned no usable decision\n${cases[0][2]}` })
-    expect(reviewer.list(String(session.id))).toMatchObject([{ attemptFailures: Array(2).fill({
+    expect(await reviewer.list(String(session.id))).toMatchObject([{ attemptFailures: Array(2).fill({
       kind: 'verdict', finish: 'max-tokens', output: 'reasoning-only',
     }) }])
     expect(parseAutoApproveVerdict('I cannot allow this')).toBeUndefined()

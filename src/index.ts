@@ -52,7 +52,7 @@ import { createDshPromptSectionController } from './dsh-prompt-sections.ts'
 import { FederatedHarnessCatalogService, TYPERT_MANIFEST, type LoadedHarnessPolicy } from './remote.ts'
 import { FederatedHarnessRuntime } from './runtime.ts'
 import {
-  AutoApproveReviewer, AutoApproveSettingsStore, autoApproveAuditPath, autoApproveAuditSink,
+  AutoApproveReviewer, AutoApproveSettingsStore, autoApproveAuditPath, autoApproveAuditSink, DEFAULT_REVIEW_CACHE_SESSIONS,
 } from './auto-approve.ts'
 import { createTogetherHostApi } from './together-host-api.ts'
 export {
@@ -274,6 +274,8 @@ export interface Config {
    * Defaults to `auto-approve`.
    */
   readonly autoApprovePresets?: string[]
+  /** Maximum recently active approval histories kept in the Host. */
+  readonly reviewCacheSessions?: number
   /**
    * Tool-name prefixes that ask DSH before they run, so a DSH-registered MCP
    * tool reaches the same approval chain as an external Harness call.
@@ -446,6 +448,7 @@ export const Config: z<Config> = z.object({
   cliDownloadIdleMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS),
   cliDownloadParallelism: z.number().step(1).min(1).max(8),
   pluginUpdateTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS),
+  reviewCacheSessions: z.number().step(1).min(1).default(DEFAULT_REVIEW_CACHE_SESSIONS),
   autoApprovePresets: z.array(z.string().min(1)).default([...DEFAULT_AUTO_APPROVE_PRESETS]),
   gatedToolPrefixes: z.array(z.string().min(1)).default([...DEFAULT_GATED_TOOL_PREFIXES]),
   reviewNativeTools: z.boolean().default(true),
@@ -482,6 +485,7 @@ interface ResolvedConfig {
   readonly cliDownloadIdleMs: number
   readonly cliDownloadParallelism: number
   readonly pluginUpdateTimeoutMs: number
+  readonly reviewCacheSessions: number
   readonly autoApprovePresets: readonly string[]
   readonly gatedToolPrefixes: readonly string[]
   readonly reviewNativeTools: boolean
@@ -517,6 +521,7 @@ function resolveConfig(config: Config): ResolvedConfig {
     cliDownloadIdleMs: config.cliDownloadIdleMs ?? 20_000,
     cliDownloadParallelism: config.cliDownloadParallelism ?? 6,
     pluginUpdateTimeoutMs: config.pluginUpdateTimeoutMs ?? 15_000,
+    reviewCacheSessions: config.reviewCacheSessions ?? DEFAULT_REVIEW_CACHE_SESSIONS,
     autoApprovePresets: config.autoApprovePresets ?? DEFAULT_AUTO_APPROVE_PRESETS,
     gatedToolPrefixes: config.gatedToolPrefixes ?? DEFAULT_GATED_TOOL_PREFIXES,
     reviewNativeTools: config.reviewNativeTools ?? true,
@@ -850,12 +855,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   // One reviewer answers asks for every route: the preset that names it is a
   // DSH Session fact, not a product one, so selecting it turns the same
   // pipeline on for DSH, Codex, and Claude Code alike.
+  const auditPath = autoApproveAuditPath()
+  const audit = autoApproveAuditSink(auditPath, error => ctx.logger.warn('Together audit writer: %s', error))
   const autoApprove = new AutoApproveReviewer(ctx, autoApproveStore, {
+    reviewCacheSessions: resolved.reviewCacheSessions,
     autoApprovePresets: resolved.autoApprovePresets,
     permissionDefaults: () => permissionDefaultsFrom(ctx as unknown as ServiceLookup),
     presets: () => permissionPresetReaderFrom(ctx as unknown as ServiceLookup),
-    audit: autoApproveAuditSink(autoApproveAuditPath()),
-  }, autoApproveAuditPath())
+    audit,
+  }, auditPath)
+  ctx.effect(() => async () => {
+    await Promise.all([autoApprove.dispose(), audit.flush()])
+  }, 'federated-harness: approval audit lifetime')
   const reviewedRequests = new WeakSet<object>()
   ctx.on('approval/request', async (request, next) => {
     if (reviewedRequests.has(request)) return next()

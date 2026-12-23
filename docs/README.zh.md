@@ -233,9 +233,11 @@ DSH 与外部引擎共用同一套交接策略。切换需要交接时，Togethe
 ### 4.3 轻量 `@会话` 引用与 `dsh_session_query` 跨会话查询
 
 - 在输入框使用 `@会话标题` 引用其他历史对话时，默认开启 `lightweightSessionReferences: true`：仅向模型注入目标 `@sessionId` 与按需读取提示，不会一次性把整篇旧对话硬塞进当前上下文。
-- 全部 10 大引擎均可直接调用 **`dsh_session_query`** 工具：
+- 外部引擎通过绑定会话的 MCP 连接使用 **`dsh_session_query`**。仅当宿主提供查询服务且本轮 Agent 获准使用该工具时，Together 才会列出并转发它。全局会话指针连接不提供跨会话查询。
   - `action: "search"`：在当前工作目录所属历史会话中按关键词全文检索（支持按 `role: "user" | "assistant"` 过滤，每页返回命中会话 ID、标题、消息序号 `seq` 与正文摘录）。
   - `action: "read"`：传入精确 `sessionId` 分页读取任意历史会话正文（不受当前工作目录限制；支持 `throughSeq` 定位与 `nextCursor` 续页，每页上限 12 KiB）。
+
+在 DSH 0.3 上，支持 `togetherHost.isExternalToolTurn(agent)` 的工具搜索插件只在原生回合延迟工具发现。外部回合仍按本轮工具快照和共享设置生成清单。
 
 ### 4.4 运行中同轮引导（Mid-Turn Steering）
 
@@ -279,7 +281,7 @@ DSH 应用供应商或模型目录变更后，**审查模型**下拉框随即刷
 ### 5.3 AI 自动审批容错与自定义 Profile 接入
 
 - **重试与故障策略**：可在设置中将**最多审查次数（含首次）**设为 `1–5`（默认 `2` 次，仅针对网络超时或无效响应重试）。若重试耗尽，按所选故障策略执行（**转交人工询问** / **直接拒绝** / **允许范围内的原生请求放行**；未分类的插件工具绝不会因审查服务故障而静默放行）。
-- **本地审计日志**：每次自动审批的模型路由、重试过程与结束类别均记录在 `~/.dsh/federated-harness/auto-approve-audit.jsonl`，便于安全复盘。
+- **本地审计日志**：按审批开始时间（UTC 月份）分文件记录操作、模型路由、重试和结果。重启后可回查历史；模型可参考同一会话最近的裁决，但历史记录不授予权限。Host 默认缓存最近访问的 32 个会话（`reviewCacheSessions`），每个最多 50 条。首次回查由工作线程分块建索引，可能需要等待；此后按新增内容更新。
 - **自定义 Profile 预设接入**：DSH 启动时，若宿主存在标准 `sandbox: workspace-write` + `approval: ask` 预设但尚未定义 `auto-approve`，插件会自动在聊天框左下角权限菜单注入 **自动审批** 选项。若你的自定义 Profile 使用了其他预设 ID，只需将该 ID 填入插件配置的 `autoApprovePresets` 数组即可接入 AI 审查。
 
 
@@ -430,7 +432,8 @@ plugins:
 | `~/.dsh/federated-harness/model-insights.json` | 模型信息卡公开基准得分与原厂价格快照缓存。 |
 | `~/.dsh/federated-harness/sessions/<sessionId>/notes.md` | 当前会话的跨引擎共享会话笔记。 |
 | `~/.dsh/federated-harness/projects/<projectHash>/notes.md` | 当前工作区的跨会话长期共享项目笔记。 |
-| `~/.dsh/federated-harness/auto-approve-audit.jsonl` | AI 自动审批审查员的本地结构化审计日志。 |
+| `~/.dsh/federated-harness/auto-approve-audit.jsonl` | 只读旧日志。新版本不追加、不删除。 |
+| `~/.dsh/federated-harness/auto-approve-audit.jsonl.d/` | `YYYY-MM.jsonl` 是新日志，`offsets-v1.sqlite` 是可重建的位置索引。日志可能包含敏感操作参数。分月不自动删除旧记录；需要节省空间时，请退出应用后将不再查询的完整旧日志或已结束的月份移到受保护的归档目录。移走的记录将无法回查。 |
 
 ### 8.2 内置诊断工具
 

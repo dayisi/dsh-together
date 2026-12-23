@@ -86,6 +86,8 @@ export interface TogetherSessionSelection {
 /** Host capability facade provided by `dsh-harness-together` to companion extensions. */
 export interface TogetherHostApi {
   readonly apiVersion: 1
+  /** @param agent Exact Agent instance. @returns Whether Together owns its current tool admission or dispatch. */
+  isExternalToolTurn(agent: Agent): boolean
   /** Shared Together state root (e.g. `~/.dsh/federated-harness`). */
   readonly dataRoot: string
   /** Resolve the shared project notes file path for a workspace root. */
@@ -154,6 +156,7 @@ export function createTogetherHostApi(deps: CreateTogetherHostApiDeps): Together
 
   return Object.freeze({
     apiVersion: 1 as const,
+    isExternalToolTurn: (agent: Agent) => runtime.isExternalToolTurn(agent),
     dataRoot,
     projectNotesFile: (cwd: string) => projectNotesFile(dataRoot, cwd),
     harnessIds: HARNESS_IDS,

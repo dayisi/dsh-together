@@ -10,7 +10,7 @@ import { AutoApproveReviewer, AutoApproveSettingsStore } from '../src/auto-appro
 import { registerControlRoutes, type ControlRouteHost } from '../src/control-routes.ts'
 import type { RuntimePathHarnessId } from '../src/harness-ids.ts'
 import {
-  APPROVAL_TOOL_CATALOG_ROUTE, AUTO_APPROVE_SETTINGS_ROUTE, BRIDGE_SETTINGS_ROUTE,
+  APPROVAL_TOOL_CATALOG_ROUTE, AUTO_APPROVE_REVIEWS_ROUTE, AUTO_APPROVE_SETTINGS_ROUTE, BRIDGE_SETTINGS_ROUTE,
   DESKTOP_RUNTIME_PATH_HEADER, PROMPT_SECTIONS_CATALOG_ROUTE, SHARED_TOOLS_CATALOG_ROUTE,
 } from '../src/invocations.ts'
 import { readRemoteBridgeSettings, remoteBridgeSettingsPath, writeRemoteBridgeSettings } from '../src/remote-bridge.ts'
@@ -72,6 +72,7 @@ describe('Harness settings routes', () => {
   let ctx: Context
   let host: WebHost
   let catalog: CatalogTools
+  let reviewer: AutoApproveReviewer
   let dispose: readonly (() => void)[]
   const cliPlan = vi.fn(async (): Promise<CliInstallPlan> => ({ kind: 'manual', reason: 'platform', url: 'https://cursor.com' }))
   const cliInstall = vi.fn(async (): Promise<CliInstallResult> => ({ status: 'ready', version: '1.2.3' }))
@@ -92,10 +93,10 @@ describe('Harness settings routes', () => {
     checkPluginUpdate.mockReset().mockResolvedValue({ tag: 'v1.2.3' })
     host = new WebHost(ctx)
     catalog = new CatalogTools(ctx)
-    const reviewer = new AutoApproveReviewer(ctx, new AutoApproveSettingsStore(join(root, 'approvals.json')), {
+    reviewer = new AutoApproveReviewer(ctx, new AutoApproveSettingsStore(join(root, 'approvals.json')), {
       autoApprovePresets: [], permissionDefaults: () => ({ sandbox: 'workspace-write', approval: 'ask' }),
       presets: () => undefined,
-    })
+    }, join(root, 'audit.jsonl'))
     dispose = registerControlRoutes(ctx, reviewer, { onCatalogSettingsChanged: modelsChanged, federatedRoot: join(root, 'federated-harness'), localHarnesses: async () => ['cursor'],
       network: createDownloadNetwork(root, 1000),
       cliInstaller: { plan: cliPlan, install: cliInstall, pending: async () => null, progress: () => null },
@@ -107,21 +108,32 @@ describe('Harness settings routes', () => {
 
   afterEach(async () => {
     for (const release of dispose) release()
+    await reviewer.dispose()
     await ctx.fiber.dispose()
     vi.unstubAllEnvs()
     await rm(root, { recursive: true, force: true })
   })
 
   async function call(path: string, method: string, body?: unknown, source?: Pick<RouteRequest, 'headers' | 'socket'>, peer?: unknown) {
-    const route = host.routes.get(path)
+    const route = host.routes.get(new URL(path, 'http://localhost').pathname)
     if (route === undefined) throw new Error(`route missing: ${path}`)
     let status = 0
     let text = ''
-    await route.handler(request(method, body, source), {
+    await route.handler({ ...request(method, body, source), url: path }, {
       writeHead(value) { status = value }, end(value) { text = value ?? '' },
     }, peer)
     return { status, body: JSON.parse(text) }
   }
+
+  it('awaits review lookup by call, exact action fallback and exclusive session cursor', async () => {
+    const record = { sessionId: 'a', id: 'id', toolName: 'bash', status: 'denied', source: 'list', startedAt: 10, callId: 'one', action: 'x y' }
+    await writeFile(join(root, 'audit.jsonl'), `${JSON.stringify(record)}\n`)
+    const reviews = async (query: string) => (await call(`${AUTO_APPROVE_REVIEWS_ROUTE}?${query}`, 'GET')).body.reviews
+    expect(await reviews('callId=one&action=other')).toEqual([record])
+    expect(await reviews('callId=missing&action=x%20y')).toEqual([record])
+    expect(await reviews('sessionId=a&since=9')).toEqual([record])
+    expect(await reviews('sessionId=a&since=10')).toEqual([])
+  })
 
   it('keeps experimental features off by default and persists local boolean toggles', async () => {
     const off = { expEnabled: false }

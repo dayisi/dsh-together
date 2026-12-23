@@ -233,9 +233,11 @@ Every managed external harness and native DSH share durable notes backed by a li
 ### 4.3 Lightweight `@session` Mentions & `dsh_session_query`
 
 - With `lightweightSessionReferences: true` (default), `@session` mentions in user prompts pass a compact `@sessionId` pointer and retrieval hint instead of dumping full historical transcripts into the prompt.
-- All 10 engines can invoke **`dsh_session_query`**:
+- External engines use **`dsh_session_query`** over session-bound MCP connections. Together lists and forwards it only when the host provides the query service and the current Agent admits the tool. Global active-session connections do not expose cross-session queries.
   - `action: "search"`: Full-text search across conversations in the current working directory (filterable by `role: "user" | "assistant"`, returning session IDs, titles, message `seq`, and short excerpts).
   - `action: "read"`: Paged reading (up to 12 KiB per page) of any loadable session by exact `sessionId` across workspaces, supporting `throughSeq` anchoring and `nextCursor` pagination.
+
+On DSH 0.3, tool search plugins that honor `togetherHost.isExternalToolTurn(agent)` defer discovery only on native turns. External turns publish tools from their own snapshot and sharing settings.
 
 ### 4.4 Mid-Turn Steering
 
@@ -279,7 +281,7 @@ The **Review model** selectors refresh when DSH applies a provider or model cata
 ### 5.3 Fault Tolerance, Audit Log & Custom Profile Wiring
 
 - **Retries & fallback policy**: Configure **Max review attempts** from `1–5` (default `2`, retrying only on transient timeouts or malformed model responses). If attempts are exhausted, DSH applies your chosen fallback (**Ask user**, **Reject**, or **Allow eligible native requests** — unclassified plugin tools never fail open).
-- **Local audit trail**: Every review route, model, retry error, and settlement category is appended to `~/.dsh/federated-harness/auto-approve-audit.jsonl`.
+- **Local audit trail**: Together records actions, review routes, retries and outcomes by UTC start month. Reviews remain searchable after a restart. Recent verdicts from the same session can inform model review but grant no permissions. The Host caches up to 50 reviews per session for the 32 most recently accessed sessions by default (`reviewCacheSessions`). The first lookup waits for a worker to index the logs in chunks. Later reads index appended data.
 - **Custom Profile presets**: On startup, if the host defines a standard `sandbox: workspace-write` + `approval: ask` preset without an `auto-approve` entry, DSH Together injects **Auto Approve** into the composer permission menu automatically. For custom Profiles with different preset IDs, add those IDs to `config.autoApprovePresets`.
 
 
@@ -430,7 +432,8 @@ DSH Together preserves the standard DSH Session JSONL format without custom brea
 | `~/.dsh/federated-harness/model-insights.json` | Cached model capability rankings and catalog pricing snapshot. |
 | `~/.dsh/federated-harness/sessions/<sessionId>/notes.md` | Shared cross-harness session notes for a single conversation. |
 | `~/.dsh/federated-harness/projects/<projectHash>/notes.md` | Durable cross-session project notes keyed to the workspace path. |
-| `~/.dsh/federated-harness/auto-approve-audit.jsonl` | Structured local audit log of AI auto-approve review attempts and outcomes. |
+| `~/.dsh/federated-harness/auto-approve-audit.jsonl` | Read-only legacy log. Together neither appends to it nor removes it. |
+| `~/.dsh/federated-harness/auto-approve-audit.jsonl.d/` | `YYYY-MM.jsonl` holds new reviews; `offsets-v1.sqlite` is a rebuildable offset index. Logs may contain sensitive action arguments. Monthly rotation does not delete history. To reclaim space, quit the app and move the legacy log or completed months you no longer need to query into protected archival storage. Archived records are not searchable. |
 
 ### 8.2 Built-in Diagnostics
 

@@ -41,9 +41,9 @@ class Server {
           this.pending.get(frame.id)!(frame)
           this.pending.delete(frame.id)
         } else if (frame.id === undefined && typeof frame.method === 'string') {
-          this.notifications.push(frame)
           const waiter = this.notificationWaiters.shift()
-          waiter?.(frame)
+          if (waiter) waiter(frame)
+          else this.notifications.push(frame)
         }
       }
     })
@@ -309,7 +309,18 @@ describe('federated MCP server', () => {
     await mkdir(requestsDir)
     const server = await launch(directory, 'dsh_session_query')
     try {
-      expect((await server.request('tools/list')).result?.tools).toEqual([expect.objectContaining({ name: 'dsh_session_query', title: '会话查询' })])
+      const list = async () => (await server.request('tools/list')).result?.tools
+      const query = { name: 'dsh_session_query', arguments: { action: 'read', sessionId: 'target' } }
+      expect(await list()).toEqual([])
+      expect((await server.request('tools/call', query)).result?.isError).toBe(true)
+      expect(await readdir(requestsDir)).toEqual([])
+      const publish = async (turnId: string, tools: { name: string }[]) => {
+        const notification = server.nextNotification(3_000)
+        await writeFile(join(directory, 'shared-tools.json'), JSON.stringify({ sessionId: 'sess-test', turnId, tools }))
+        expect((await notification).method).toBe('notifications/tools/list_changed')
+      }
+      await publish('admitted', [{ name: 'dsh_session_query' }])
+      expect(await list()).toEqual([expect.objectContaining({ name: 'dsh_session_query', title: '会话查询' })])
       const args = { action: 'read', sessionId: 'target', role: 'user', cursor: 'opaque' }
       const call = server.request('tools/call', { name: 'dsh_session_query', arguments: args })
       let requestFile: string | undefined
@@ -322,6 +333,9 @@ describe('federated MCP server', () => {
       const text = JSON.stringify({ sessionId: 'target', items: [], nextCursor: 'next' })
       await writeFile(join(requestsDir, `${request.id}.response.json`), JSON.stringify({ ok: true, text }))
       expect((await call).result?.content?.[0]?.text).toBe(text)
+      await publish('revoked', [])
+      expect(await list()).toEqual([])
+      expect((await server.request('tools/call', query)).result?.isError).toBe(true)
     } finally {
       server.stop()
       await rm(directory, { recursive: true, force: true })

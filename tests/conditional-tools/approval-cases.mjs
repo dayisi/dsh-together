@@ -94,8 +94,8 @@ export function registerApprovalCases(test) {
       if (reviewer) {
         assert.ok(questions.length > 0)
         assert.ok(questions.every(q => q.includes('Attempted action: ' + JSON.stringify(action))))
-        assert.equal(reviewer.list(id).at(-1).action, JSON.stringify(action))
-        if (outcome === 'model-timeout') assert.match(reviewer.list(id).at(-1).rationale, /timed out/i)
+        assert.equal((await reviewer.list(id)).at(-1).action, JSON.stringify(action))
+        if (outcome === 'model-timeout') assert.match((await reviewer.list(id)).at(-1).rationale, /timed out/i)
       }
       await f.harness.closeSharedToolTurn(turn)
     })

@@ -804,7 +804,7 @@ export function registerControlRoutes(
   disposers.push(webServer.register({
     kind: 'exact',
     path: AUTO_APPROVE_REVIEWS_ROUTE,
-    handler: (request, response) => {
+    handler: async (request, response) => {
       const method = request.method ?? 'GET'
       if (method !== 'GET' && method !== 'HEAD') {
         json(response, 405, { error: 'method not allowed' })
@@ -818,12 +818,12 @@ export function registerControlRoutes(
       // A transcript row knows the call it belongs to. Native call ids and the
       // ids DSH logs for the same call can differ, so the row may also name the
       // exact action text the reviewer recorded.
-      const byCall = callId === null ? [] : reviewer.listByCall(callId)
+      const byCall = callId === null ? [] : await reviewer.listByCall(callId)
       const found: readonly AutoApproveReview[] = byCall.length > 0
         ? byCall
         : (action !== null
-          ? reviewer.listByAction(action)
-          : (sessionId === '' ? [] : reviewer.list(sessionId, Number.isFinite(since) ? since : 0)))
+          ? await reviewer.listByAction(action)
+          : (sessionId === '' ? [] : await reviewer.list(sessionId, Number.isFinite(since) ? since : 0)))
       const reviews = found
 
       json(response, 200, { reviews })

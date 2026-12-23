@@ -570,13 +570,19 @@ function visibleSharedTools(manifest = sharedManifest()) {
   return manifest.tools.filter((tool) => typeof tool.name === "string" && tool.name.startsWith("dsh_tool_") && tool.name !== `dsh_tool_${SESSION_QUERY_TOOL}` && (sessionBound || !needsBoundSession(tool.name)));
 }
 
+function visibleBuiltins(manifest) {
+  const query = sessionBound && manifest.tools.some(tool => tool.name === SESSION_QUERY_TOOL);
+  return TOOLS.filter(tool => tool.id !== SESSION_QUERY_TOOL || query);
+}
+
 function visibleToolFingerprint(manifest) {
-  return JSON.stringify(visibleSharedTools(manifest).map((tool) => [
+  const shared = visibleSharedTools(manifest).map((tool) => [
     tool.name,
     typeof tool.title === "string" ? tool.title : "",
     typeof tool.description === "string" ? tool.description : "",
     tool.inputSchema ?? null,
-  ]));
+  ]);
+  return JSON.stringify([visibleBuiltins(manifest).map(tool => tool.id), shared]);
 }
 
 let lastAdvertisedFingerprint;
@@ -652,7 +658,7 @@ async function handleRequest(message) {
       }
       return jsonRpcResult(id, {
         tools: [
-          ...TOOLS.map((tool) => ({
+          ...visibleBuiltins(manifest).map((tool) => ({
             name: tool.id,
             description: READ_IDS.has(tool.id) ? `${READ_PREFIX}${tool.id}]\n${tool.description}` : tool.description,
             inputSchema: tool.inputSchema,
@@ -676,7 +682,7 @@ async function handleRequest(message) {
       if (!sessionBound && needsBoundSession(name)) {
         return jsonRpcResult(id, { content: [{ type: "text", text: "Team task tools require a managed session-bound MCP connection (--handoff and --session, without --sessions-root)." }], isError: true });
       }
-      const builtin = typeof name === "string" && enabledTools.includes(name) && TOOLS.some((tool) => tool.id === name);
+      const builtin = typeof name === "string" && visibleBuiltins(manifest).some((tool) => tool.id === name);
       const shared = typeof name === "string" && name.startsWith("dsh_tool_") && visibleSharedTools(manifest).some((tool) => tool.name === name);
       if (!builtin && !shared) {
         return jsonRpcResult(id, { content: [{ type: "text", text: "This tool is not shared with the current MCP connection." }], isError: true });

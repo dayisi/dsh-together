@@ -7,7 +7,7 @@
  *
  * The review is recorded while it runs and when it settles, so a client can
  * show the state at the tool call it decides. Records are session-scoped,
- * bounded, and duplicated into an append-only audit file.
+ * bounded, and appended to monthly audit files.
  * @module dsh-together/auto-approve
  */
 
@@ -31,7 +31,7 @@ import { automaticReviewModel, providerCatalog } from './review-model.ts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, open, readFile, rename } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { ApprovalHistory } from './auto-approve-history.ts'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -301,6 +301,8 @@ export interface AutoApproveVerdict {
 }
 
 const REVIEWS_PER_SESSION = 50
+/** Default number of Session histories the reviewer retains in the Host. */
+export const DEFAULT_REVIEW_CACHE_SESSIONS = 32
 
 /**
  * Read one reviewer answer. The prompt demands JSON, but a model may wrap it in
@@ -460,8 +462,10 @@ export interface AutoApproveReviewerOptions {
   readonly permissionDefaults: () => PermissionDefaults
   /** Preset reader, when the profile composes the preset service. */
   readonly presets: () => PermissionPresetReader | undefined
+  /** Maximum number of live or recently viewed Sessions retained in memory. */
+  readonly reviewCacheSessions?: number
   /** Audit log sink; failures are reported and ignored. */
-  readonly audit?: (record: AutoApproveReview) => void
+  readonly audit?: ((record: AutoApproveReview) => void) & { flush?: () => Promise<void> }
   /** Clock, injectable for tests. */
   readonly now?: () => number
 }
@@ -494,15 +498,11 @@ function streamFailure(kind: 'aborted' | 'error', failure?: LlmFailure): AutoApp
  */
 export class AutoApproveReviewer {
   private readonly reviews = new Map<string, AutoApproveReview[]>()
-  /** Latest review per native call id, so a transcript row can find its own. */
   private readonly byCall = new Map<string, AutoApproveReview>()
-
-  /**
-   * @param ctx - owning Cordis Context; the `llm` service runs review calls.
-   * @param store - settings document.
-   * @param options - presets, deployment defaults, and audit sink.
-   */
-  private loaded = false
+  private readonly byAction = new Map<string, AutoApproveReview>()
+  private readonly history?: ApprovalHistory
+  private readonly hydrated = new Set<string>()
+  private readonly loading = new Map<string, Promise<AutoApproveReview[]>>()
   private readonly loadModels: ReturnType<typeof providerCatalog>
   private observedLocale: string | undefined
 
@@ -511,9 +511,12 @@ export class AutoApproveReviewer {
     private readonly store: AutoApproveSettingsStore,
     private readonly options: AutoApproveReviewerOptions,
     /** Audit file whose settled records seed the index after a restart. */
-    private readonly auditPath?: string,
+    auditPath?: string,
   ) {
     this.loadModels = providerCatalog(ctx)
+    if (auditPath !== undefined) {
+      this.history = new ApprovalHistory(auditPath, error => ctx.logger.warn('Together audit reader: %s', error))
+    }
   }
 
   /** @returns Registered DSH providers and their advertised review models. */
@@ -557,60 +560,58 @@ export class AutoApproveReviewer {
    * @param since - exclusive lower bound on `startedAt`.
    * @returns reviews in start order.
    */
-  list(sessionId: string, since = 0): readonly AutoApproveReview[] {
-    this.loadAudit()
-    return (this.reviews.get(sessionId) ?? []).filter(review => review.startedAt > since)
-  }
-
-  /**
-   * Seed the in-memory index from the audit file once, so a transcript row
-   * still finds a review that ran before this Host process started.
-   */
-  private loadAudit(): void {
-    if (this.loaded || this.auditPath === undefined) return
-    this.loaded = true
-    try {
-      const text = readFileSync(this.auditPath, 'utf8')
-      for (const line of text.split('\n')) {
-        if (line.trim() === '') continue
-        try {
-          const parsed = JSON.parse(line) as AutoApproveReview
-          if (typeof parsed?.sessionId !== 'string') continue
-          this.remember(parsed)
-        } catch {
-          // A partial line at the tail of an append-only file is expected.
-        }
+  async list(sessionId: string, since = 0): Promise<readonly AutoApproveReview[]> {
+    let rows = this.reviews.get(sessionId)
+    if (this.history && !this.hydrated.has(sessionId)) {
+      let pending = this.loading.get(sessionId)
+      if (!pending) {
+        pending = this.restore(this.history, sessionId).finally(() => this.loading.delete(sessionId))
+        this.loading.set(sessionId, pending)
       }
-    } catch {
-      // No audit file yet.
-    }
+      rows = await pending
+    } else if (rows) this.cache(sessionId, rows)
+    return (rows ?? []).filter(review => review.startedAt > since)
   }
 
-  /**
-   * @param callId - native tool call id the ask named.
-   * @returns the review for that call, when one ran.
-   */
-  listByCall(callId: string): readonly AutoApproveReview[] {
-    this.loadAudit()
-    const review = this.byCall.get(callId)
-    return review === undefined ? [] : [review]
+  private async restore(history: ApprovalHistory, sessionId: string): Promise<AutoApproveReview[]> {
+    await this.options.audit?.flush?.()
+    const rows = await history.read('session', sessionId, REVIEWS_PER_SESSION)
+    const live = this.reviews.get(sessionId) ?? []
+    if (!rows) return live
+    // A verdict can settle while the worker reads its earlier reviewing record.
+    const merged = new Map(rows.map(row => [row.id, row]))
+    for (const row of live) merged.set(row.id, row)
+    const ordered = [...merged.values()].sort((a, b) => a.startedAt - b.startedAt)
+    const recent = ordered.slice(-REVIEWS_PER_SESSION)
+    for (const row of ordered.slice(0, -REVIEWS_PER_SESSION)) this.forget(row)
+    this.cache(sessionId, recent)
+    this.hydrated.add(sessionId)
+    return recent
   }
 
-  /**
-   * @param action - attempted action text recorded on the review.
-   * @returns the newest review of that exact action, when one ran.
-   */
-  listByAction(action: string): readonly AutoApproveReview[] {
-    this.loadAudit()
-    const sessions = [...this.reviews.values()]
-    for (let index = sessions.length - 1; index >= 0; index -= 1) {
-      const list = sessions[index] ?? []
-      for (let at = list.length - 1; at >= 0; at -= 1) {
-        const review = list[at]
-        if (review !== undefined && review.action === action) return [review]
-      }
-    }
-    return []
+  /** @param callId - Native call id. @returns The latest review of that call. */
+  async listByCall(callId: string): Promise<readonly AutoApproveReview[]> {
+    return this.lookup('call', this.byCall, callId)
+  }
+
+  /** @param action - Exact attempted action. @returns The most recent matching review. */
+  async listByAction(action: string): Promise<readonly AutoApproveReview[]> {
+    return this.lookup('action', this.byAction, action)
+  }
+
+  private async lookup(kind: 'call' | 'action', index: Map<string, AutoApproveReview>, key: string): Promise<readonly AutoApproveReview[]> {
+    const live = index.get(key)
+    if (live) return [live]
+    if (!this.history) return []
+    await this.options.audit?.flush?.()
+    const rows = await this.history.read(kind, key, 1) ?? []
+    const newer = index.get(key)
+    return newer ? [newer] : rows
+  }
+
+  /** Release the historical reader when the plugin unloads. */
+  async dispose(): Promise<void> {
+    await this.history?.dispose()
   }
 
   /**
@@ -672,6 +673,9 @@ export class AutoApproveReviewer {
 
     if (!settings.enabled || !permission.autoApprove) return { decision: 'ask' }
 
+    // Audit availability is not a model failure and cannot trigger the allow-on-error policy.
+    const prior = await this.list(base.sessionId)
+    request.signal?.throwIfAborted()
     let reviewSettings = settings
     let verdict: AutoApproveVerdict
     const attemptFailures: AutoApproveAttemptFailure[] = []
@@ -693,7 +697,7 @@ export class AutoApproveReviewer {
       this.record({ ...base, status: 'reviewing', source: 'model', provider: reviewSettings.provider, model: reviewSettings.model })
       verdict = await this.review(reviewSettings, request, {
         ...subject,
-        evidence: reviewEvidence(request.session, this.reviews.get(String(request.session.id)) ?? []),
+        evidence: reviewEvidence(request.session, prior),
       }, base.id, permission.sandbox, attemptFailures)
       request.signal?.throwIfAborted()
     } catch (error: unknown) {
@@ -755,14 +759,37 @@ export class AutoApproveReviewer {
     return (this.options.now ?? Date.now)()
   }
 
+  private forget(review: AutoApproveReview): void {
+    if (review.callId !== undefined && this.byCall.get(review.callId) === review) this.byCall.delete(review.callId)
+    if (review.action !== undefined && this.byAction.get(review.action) === review) this.byAction.delete(review.action)
+  }
+
+  private cache(sessionId: string, list: AutoApproveReview[]): void {
+    this.reviews.delete(sessionId)
+    this.reviews.set(sessionId, list)
+    if (this.reviews.size <= (this.options.reviewCacheSessions ?? DEFAULT_REVIEW_CACHE_SESSIONS)) return
+    const oldest = this.reviews.keys().next().value
+    if (oldest === undefined) return
+    for (const review of this.reviews.get(oldest) ?? []) this.forget(review)
+    this.reviews.delete(oldest)
+    this.hydrated.delete(oldest)
+  }
+
   private remember(settled: AutoApproveReview): void {
     const list = this.reviews.get(settled.sessionId) ?? []
     const index = list.findIndex(entry => entry.id === settled.id)
     if (index >= 0) list[index] = settled
     else list.push(settled)
-    while (list.length > REVIEWS_PER_SESSION) list.shift()
-    this.reviews.set(settled.sessionId, list)
+    if (list.length > REVIEWS_PER_SESSION) {
+      const dropped = list.shift()
+      if (dropped) this.forget(dropped)
+    }
+    this.cache(settled.sessionId, list)
     if (settled.callId !== undefined) this.byCall.set(settled.callId, settled)
+    if (settled.action !== undefined) {
+      const previous = this.byAction.get(settled.action)
+      if (!previous || previous.startedAt <= settled.startedAt) this.byAction.set(settled.action, settled)
+    }
   }
 
   private record(review: Omit<AutoApproveReview, 'settledAt'>): void {
@@ -877,19 +904,26 @@ export class AutoApproveReviewer {
 }
 
 /**
- * Append one review to the audit file, creating its directory on first use.
- * @param path - audit file location.
- * @returns a sink the reviewer accepts.
+ * Serialize appends per sink. Both phases of a review belong to its UTC start month.
+ * @param path - Original audit file; monthly segments live beside it.
+ * @param warn - Report storage errors without logging review text.
+ * @returns A best-effort writer with a shutdown barrier.
  */
-export function autoApproveAuditSink(path: string): (review: AutoApproveReview) => void {
-  return (review) => {
-    void (async () => {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await appendFile(path, `${JSON.stringify(review)}\n`, { encoding: 'utf8' })
-    })().catch(() => {
+export function autoApproveAuditSink(path: string, warn?: (message: string) => void) {
+  const directory = `${path}.d`
+  let pending = Promise.resolve()
+  const write = (review: AutoApproveReview): Promise<void> => {
+    pending = pending.then(async () => {
+      const month = new Date(review.startedAt).toISOString().slice(0, 7)
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      await appendFile(join(directory, `${month}.jsonl`), `${JSON.stringify(review)}\n`, { encoding: 'utf8', mode: 0o600 })
+    }).catch(error => {
       // The audit trail is best effort: a read-only home must not fail a turn.
+      warn?.(String(error))
     })
+    return pending
   }
+  return Object.assign(write, { flush: () => pending })
 }
 
 /**

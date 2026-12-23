@@ -14,6 +14,8 @@ const versionDefine = {
 await rm(lib, { recursive: true, force: true })
 await mkdir(new URL('./types/', lib), { recursive: true })
 
+await copyFile(new URL('./src/auto-approve-audit-worker.mjs', root), new URL('./auto-approve-audit-worker.mjs', lib))
+
 // The federated MCP server ships as plain zero-dependency Node: harnesses
 // launch it directly, so it must not depend on the bundled plugin output.
 await copyFile(

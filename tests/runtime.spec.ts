@@ -177,7 +177,7 @@ describe('FederatedHarnessRuntime', () => {
     if (!row || row.kind !== 'tool' || row.id === undefined) throw new Error('missing recorded call')
     const callId = memberToolCallId(1, 2, row.id)
     expect(questions).toEqual([expect.stringContaining(`Attempted action: ${JSON.stringify(action)}`)])
-    expect(reviewer.list(String(session.id))).toMatchObject([{ callId, action: JSON.stringify(action), source: 'model', status: 'approved' }])
+    expect(await reviewer.list(String(session.id))).toMatchObject([{ callId, action: JSON.stringify(action), source: 'model', status: 'approved' }])
     expect(session.snapshotEvents().find(event => event.type === 'approval/asked')?.data).toMatchObject({ callId })
     expect(session.snapshotEvents().find(event => event.type === 'approval/decided')?.data).toMatchObject({ outcome: 'allowed-once' })
     expect(session.snapshotEvents().some(event => event.type === 'tool/call')).toBe(false)
@@ -275,6 +275,49 @@ describe('FederatedHarnessRuntime', () => {
     expect(transcript).not.toContain('exact instruction')
     expect(transcript).not.toContain(exactPayload)
     expect(JSON.stringify(session.snapshotEvents())).not.toContain('exact submitted message')
+  })
+
+  it('publishes session query only for the admitted external agent with a query service', async () => {
+    const ctx = await mount()
+    const cwd = await workspace()
+    const agent = testAgent(ctx, testSession(cwd, 'query-turn'))
+    const other = testAgent(ctx, testSession(cwd, 'query-other'))
+    const runtime = ctx.federatedHarness
+    const directory = resolveHandoffDirectory(cwd, '.federated', agent.id)
+    let admitted = true
+    class Tools extends Service {
+      constructor() { super(ctx, 'tools') }
+      async resolve() {
+        expect(runtime.isExternalToolTurn(agent)).toBe(true)
+        expect(runtime.isExternalToolTurn(other)).toBe(false)
+        return { view: () => new Map(), dispose() {} }
+      }
+      schemas() { return admitted ? [{ name: 'dsh_session_query' }, { name: 'unshared' }] : [] }
+    }
+    class Query extends Service { constructor() { super(ctx, 'sessionQuery') } }
+    new Tools()
+    const lists: string[][] = []
+    runtime.register({
+      info: info(),
+      async runTurn(request) {
+        const manifest = JSON.parse(await readFile(join(directory, 'shared-tools.json'), 'utf8'))
+        lists.push(manifest.tools.map((entry: { name: string }) => entry.name))
+        request.emit({ type: 'assistant', id: 'query-ack', phase: 'final', content: [{ type: 'text', text: 'Done.' }] })
+        return { status: 'completed', binding: { nativeSessionId: String(agent.id), updatedAt: '2026-11-20T00:00:00.000Z' } }
+      },
+    })
+    await runtime.select(agent, 'codex', 'default')
+    for (const turn of [1, 2, 3]) {
+      if (turn === 2) new Query()
+      if (turn === 3) admitted = false
+      const messages = [input('Query')]
+      agent.session.append('turn/start', { turn })
+      await testPreStep(ctx, ctx, 'agent/pre-step', { agent, messages, turn, step: 1, signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages }))
+      expect(runtime.isExternalToolTurn(agent)).toBe(false)
+      agent.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    expect(lists).toEqual([[], ['dsh_session_query'], []])
   })
 
   it('dispatches a bridged goal pause in its own driver after another session starts the poller', async () => {

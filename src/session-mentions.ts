@@ -33,7 +33,7 @@ export function resolveSessionMentions(message: UserMessage): UserMessage {
     return { ...block, text }
   })
   if (!changed) return message
-  if (ids.size > 0) content.push({ type: 'text', text: `Referenced DSH session ids: ${JSON.stringify([...ids])}. To read relevant history, call ${SESSION_QUERY_TOOL} with action="read" and sessionId.` })
+  if (ids.size > 0) content.push({ type: 'text', text: `Referenced DSH session ids: ${JSON.stringify([...ids])}. If ${SESSION_QUERY_TOOL} is available, use it with action="read" and sessionId to read relevant history.` })
   return freezeMessage({ ...message, content })
 }
 

@@ -43,6 +43,7 @@
     "lib/permission-preset.js",
     "lib/client.js",
     "lib/federated-mcp.js",
+    "lib/auto-approve-audit-worker.mjs",
     "lib/index.js.map",
     "lib/types/**/*.d.ts",
     "lib/types/**/*.d.ts.map",

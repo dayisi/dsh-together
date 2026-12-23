@@ -2363,6 +2363,14 @@ export class FederatedHarnessRuntime extends Service {
     }, turn => this.closeSharedToolTurn(turn))
   }
 
+  /**
+   * @param agent Agent whose tool registry is being consulted.
+   * @returns True from before snapshot capture until all accepted requests have drained.
+   */
+  isExternalToolTurn(agent: Agent): boolean {
+    return this.turnAgents.get(String(agent.session.id))?.agent === agent
+  }
+
   private async prepareSharedToolTurn(agent: Agent, directory: string, signal: AbortSignal,
     selection: Partial<NativeToolSelection> | undefined, planTurn?: { readonly harness: ExternalHarnessId }): Promise<SharedToolTurn> {
     const sessionId = String(agent.session.id)
@@ -2467,12 +2475,15 @@ export class FederatedHarnessRuntime extends Service {
       || (teamTaskBridge && (TEAM_TASK_TOOLS as readonly string[]).includes(tool.name))
       || (tool.name === SIDE_TOOL ? sideToolEnabled(this.ctx, settings, String(agent.session.id)) : shared[tool.name] === true),
     ).map(tool => tool.name))
+    // A managed MCP connection can outlive the turn that launched it.
+    if (this.ctx.get('sessionQuery') !== undefined) enabled.add(SESSION_QUERY_TOOL)
+    else enabled.delete(SESSION_QUERY_TOOL)
     const bridgedPlanExit = planTurn !== undefined && planTurn.harness === 'codex'
     if (bridgedPlanExit) enabled.add('exit_plan_mode')
     const entries = catalog
       .filter(tool => enabled.has(tool.name) && !(agent.session.header.parentSession !== undefined && TEMPLATE_TOOLS.some(name => name === tool.name)))
       .map(tool => ({
-        name: `dsh_tool_${tool.name}`,
+        name: tool.name === SESSION_QUERY_TOOL ? SESSION_QUERY_TOOL : `dsh_tool_${tool.name}`,
         ...sharedToolTitle(tool.name),
         description: tool.description === '' ? `DSH tool: ${tool.name}` : tool.description,
         inputSchema: tool.parameters,
@@ -2539,6 +2550,9 @@ export class FederatedHarnessRuntime extends Service {
       turn.lease.assertAcceptedRequest(request)
       if (request.source !== 'session-bound' && request.source !== 'static') throw new Error('shared tool request has no known MCP connection source')
       turn.signal?.throwIfAborted()
+      if (request.tool === SESSION_QUERY_TOOL && (request.source !== 'session-bound' || !turn.lease.publishedTools.has(SESSION_QUERY_TOOL))) {
+        throw new Error('session query is not available to this connection and turn')
+      }
       if (request.tool === 'dsh_open_file') {
         // UI 动作：交给该会话的 Web 客户端执行（打开侧栏预览），不经工具管道。
         // 自动注入组不受共享开关约束。
