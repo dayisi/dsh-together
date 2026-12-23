@@ -397,16 +397,16 @@ describe('Harness settings routes', () => {
     const save = (appearance: unknown) => call(BRIDGE_SETTINGS_ROUTE, 'POST', { appearance })
     expect((await save({ showQuota: false, quotaStyle: 'bar' })).status).toBe(200)
     expect((await save({ harnessOrder: ['zcode', 'dsh'] })).status).toBe(200)
-    expect((await save({ pickerLayout: 'sidebar', runAnimation: 'spin' })).status).toBe(200)
+    expect((await save({ pickerLayout: 'sidebar', pickerStyle: 'compact', showPickerSearch: false, runAnimation: 'spin' })).status).toBe(200)
     expect((await save({ modelOrder: { codex: ['a', 'b'], dsh: ['c'] } })).status).toBe(200)
     expect((await save({ modelOrder: { codex: ['b', 'a'] } })).status).toBe(200)
-    for (const invalid of [{ showQuota: 'off' }, { quotaStyle: 'numeric' }, { pickerLayout: 'floating' }, { runAnimation: 'flash' },
+    for (const invalid of [{ showQuota: 'off' }, { quotaStyle: 'numeric' }, { pickerLayout: 'floating' }, { pickerStyle: 'dense' }, { showPickerSearch: 'yes' }, { runAnimation: 'flash' },
       { harnessOrder: ['dsh', 'dsh'] }, { harnessOrder: ['unknown'] }, { modelOrder: { codex: ['a', 'a'] } },
       { modelOrder: { codex: [''] } }, { modelOrder: { unknown: ['a'] } }, null]) {
       expect((await save(invalid)).status).toBe(400)
     }
     expect((await call(BRIDGE_SETTINGS_ROUTE, 'GET')).body.settings.appearance).toEqual({
-      showQuota: false, quotaStyle: 'bar', pickerLayout: 'sidebar', runAnimation: 'spin', harnessOrder: ['zcode', 'dsh'],
+      showQuota: false, quotaStyle: 'bar', pickerLayout: 'sidebar', pickerStyle: 'compact', showPickerSearch: false, runAnimation: 'spin', harnessOrder: ['zcode', 'dsh'],
       modelOrder: { codex: ['b', 'a'], dsh: ['c'] },
     })
   })

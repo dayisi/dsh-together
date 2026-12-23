@@ -5,12 +5,17 @@ import { HARNESS_IDS } from './harness-ids.ts'
 /** Layouts for the model information card and its settings previews. */
 export const MODEL_INSIGHT_LAYOUTS = ['columns', 'scale', 'table'] as const
 
+/** Row density styles for the model picker list. */
+export const PICKER_STYLES = ['standard', 'compact'] as const
+
 /** Optional fields let older settings documents retain the default appearance. */
 export const appearanceSchema = z.object({
   showQuota: z.boolean().optional(),
   quotaStyle: z.enum(['sector', 'bar']).optional(),
   refreshOnQuotaHover: z.boolean().optional(),
   pickerLayout: z.enum(['stacked', 'sidebar']).optional(),
+  pickerStyle: z.enum(PICKER_STYLES).optional(),
+  showPickerSearch: z.boolean().optional(),
   showModelInsights: z.boolean().optional(),
   modelInsightLayout: z.enum(MODEL_INSIGHT_LAYOUTS).optional(),
   runAnimation: z.enum(['bounce', 'spin', 'breathe']).optional(),
@@ -23,7 +28,8 @@ export type AppearanceSettings = z.infer<typeof appearanceSchema>
 
 /** Default appearance applied when a field has not been set. */
 export const DEFAULT_APPEARANCE = {
-  showQuota: true, quotaStyle: 'sector', refreshOnQuotaHover: false, pickerLayout: 'sidebar', runAnimation: 'breathe',
+  showQuota: true, quotaStyle: 'sector', refreshOnQuotaHover: false, pickerLayout: 'sidebar',
+  pickerStyle: 'standard', showPickerSearch: true, runAnimation: 'breathe',
   showModelInsights: true, modelInsightLayout: 'columns',
 } as const satisfies Required<Omit<AppearanceSettings, 'harnessOrder' | 'modelOrder'>>
 
@@ -34,6 +40,8 @@ export function resolveAppearance(settings?: AppearanceSettings) {
     quotaStyle: settings?.quotaStyle ?? DEFAULT_APPEARANCE.quotaStyle,
     refreshOnQuotaHover: settings?.refreshOnQuotaHover ?? DEFAULT_APPEARANCE.refreshOnQuotaHover,
     pickerLayout: settings?.pickerLayout ?? DEFAULT_APPEARANCE.pickerLayout,
+    pickerStyle: settings?.pickerStyle ?? DEFAULT_APPEARANCE.pickerStyle,
+    showPickerSearch: settings?.showPickerSearch ?? DEFAULT_APPEARANCE.showPickerSearch,
     showModelInsights: settings?.showModelInsights ?? DEFAULT_APPEARANCE.showModelInsights,
     modelInsightLayout: settings?.modelInsightLayout ?? DEFAULT_APPEARANCE.modelInsightLayout,
     runAnimation: settings?.runAnimation ?? DEFAULT_APPEARANCE.runAnimation,

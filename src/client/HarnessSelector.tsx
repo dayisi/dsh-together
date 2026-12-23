@@ -38,7 +38,36 @@ import { HarnessQuota, type HarnessQuotaLoader } from './HarnessQuota.tsx'
 import { modelInsightFitsBeside, useModelInsightPreview } from './ModelInsightCard.tsx'
 import { ModelMenuOptions, type ModelMenuOptionsHost } from './ModelMenuOptions.tsx'
 import type { DshModelCatalogGroup } from './TeamMembersPanel.tsx'
+import {
+  computeStackedHarnessRowWidth,
+  groupPickerRows,
+  matchesModelSearch,
+  MAX_PICKER_HEIGHT_RATIO,
+  MAX_PICKER_WIDTH_RATIO,
+  MIN_PICKER_HEIGHT,
+  MIN_PICKER_WIDTH,
+  pickerSizeBucket,
+  readPickerSizeMap,
+  resolveModelProvider,
+  resolveStoredPickerSize,
+  scoreModelSearch,
+  writePickerSizeRatio,
+  type PickerModel,
+  type PickerRow,
+  type PickerSizeRatio,
+  type ProviderGroup,
+} from './picker-helpers.ts'
 import css from './HarnessSelector.module.css'
+
+export {
+  computeStackedHarnessRowWidth,
+  groupPickerRows,
+  matchesModelSearch,
+  pickerSizeBucket,
+  resolveModelProvider,
+  resolveStoredPickerSize,
+  scoreModelSearch,
+}
 
 /** Keys that move a range input's value. */
 const SLIDER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
@@ -99,6 +128,10 @@ export type EffortTone = 'off' | 'low' | 'medium' | 'high' | 'max'
 
 const STAR_FILLED_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.6c.42 0 .8.24.98.62l2.33 4.86 5.34.74c.88.12 1.23 1.2.6 1.82l-3.88 3.74.94 5.31c.15.88-.77 1.54-1.56 1.12L12 18.27l-4.75 2.54c-.79.42-1.71-.24-1.56-1.12l.94-5.31-3.88-3.74c-.63-.62-.28-1.7.6-1.82l5.34-.74 2.33-4.86c.18-.38.56-.62.98-.62Z"/></svg>'
 const STAR_OUTLINE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2l2.44 5.06 5.56.77-4.05 3.9.98 5.52L12 15.8l-4.93 2.65.98-5.52-4.05-3.9 5.56-.77L12 3.2Z"/></svg>'
+const SEARCH_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5 14 14"/></svg>'
+const CLEAR_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>'
+const CHEVRON_SVG = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25 6 7.75 9.5 4.25"/></svg>'
+const COLLAPSED_GROUPS_STORAGE = 'dsh-together.picker-collapsed-groups'
 
 /** Map a reasoning effort id/position to a semantic visual color tone. */
 export function effortTone(levelId: string | undefined, index = 0, total = 1): EffortTone {
@@ -135,8 +168,46 @@ export function lookupRememberedEffort(
   return undefined
 }
 
-interface PickerModel extends HarnessModelInfo {
-  readonly provider?: { readonly id: string; readonly name: string }
+function readCollapsedGroups(): ReadonlySet<string> {
+  if (typeof window === 'undefined') return new Set()
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_GROUPS_STORAGE)
+    if (raw === null) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((item): item is string => typeof item === 'string' && item !== ''))
+  } catch (error) {
+    // Storage can be unavailable in hardened renderers; fall back to all groups expanded.
+    void error
+    return new Set()
+  }
+}
+
+function writeCollapsedGroups(keys: ReadonlySet<string>): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(COLLAPSED_GROUPS_STORAGE, JSON.stringify([...keys]))
+  } catch (error) {
+    // Storage can be unavailable in hardened renderers; keep the in-memory collapse state.
+    void error
+  }
+}
+
+type ResizeEdge = 'top' | 'left' | 'right' | 'top-left' | 'top-right'
+
+interface ActiveResize {
+  readonly edge: ResizeEdge
+  readonly startX: number
+  readonly startY: number
+  readonly startWidth: number
+  readonly startHeight: number
+  readonly startLeft: number
+  readonly startBottom: number
+  readonly safeTop: number
+  readonly maxVisibleHeight: number
+  readonly bucket: string
+  width: number
+  height: number
 }
 
 function insightIdentity(model: PickerModel, harness: HarnessId) {
@@ -213,7 +284,7 @@ function EffortSlider(
   const shownLevel = preview ?? level
   const tone = effortTone(shownLevel?.id, shownIndex, levels.length)
   return (
-    <span className={css.slider} data-effort-tone={tone} data-previewing={preview !== undefined || dragging}>
+    <span className={css.slider} data-effort-tone={tone} data-previewing={preview !== undefined || dragging} data-dragging={dragging}>
       <span className={css.effortName} data-previewing={preview !== undefined || dragging} aria-hidden="true">
         {preview?.name ?? level?.name ?? ''}
       </span>
@@ -319,10 +390,15 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
   const [localEfforts, setLocalEfforts] = useState<Readonly<Record<string, string>>>({})
   const [localFavorites, setLocalFavorites] = useState<readonly FavoriteModel[] | undefined>(undefined)
   const [localPickerTab, setLocalPickerTab] = useState<'favorites' | 'harness' | undefined>(undefined)
-  const { pickerLayout, quotaStyle, showQuota, refreshOnQuotaHover, showModelInsights, modelInsightLayout } = resolveAppearance(availability.appearance)
+  const {
+    pickerLayout, pickerStyle, quotaStyle, showQuota, refreshOnQuotaHover, showModelInsights, modelInsightLayout,
+  } = resolveAppearance(availability.appearance)
   const agentTeamMode = availability.agentTeamMode ?? DEFAULT_AGENT_TEAM_MODE
   const [preferencesReady, setPreferencesReady] = useState(false)
   const [previewTab, setPreviewTab] = useState<PickerTab | undefined>(undefined)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => readCollapsedGroups())
+  const [sizeMap, setSizeMap] = useState<Record<string, PickerSizeRatio>>(() => readPickerSizeMap())
   const [catalogs, setCatalogs] = useState<Partial<Record<ExternalHarness, CatalogState>>>({})
   const [quota, setQuota] = useState<{ harness: HarnessId; value: NativeQuota }>()
   const [quotaRefreshNonce, setQuotaRefreshNonce] = useState(0)
@@ -333,6 +409,53 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
   const [error, setError] = useState<string | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const scrollTrackRef = useRef<HTMLDivElement | null>(null)
+  const scrollThumbRef = useRef<HTMLDivElement | null>(null)
+  const scrollDragRef = useRef<{
+    readonly startY: number
+    readonly startScrollTop: number
+    readonly maxScroll: number
+    readonly maxOffset: number
+  } | null>(null)
+  const scrollPulseTimerRef = useRef<number | undefined>(undefined)
+  const groupedListRef = useRef(false)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const resizingRef = useRef<ActiveResize | null>(null)
+  const isDesktopApp = typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)
+
+  const syncScrollbar = (pulse = false): void => {
+    const list = listRef.current
+    const track = scrollTrackRef.current
+    const thumb = scrollThumbRef.current
+    if (list === null || track === null || thumb === null) return
+    const { scrollHeight, clientHeight, scrollTop } = list
+    const maxScroll = scrollHeight - clientHeight
+    const overflowing = clientHeight > 0 && maxScroll > 1
+    list.dataset.scrollable = String(overflowing)
+    list.dataset.fadeTop = String(overflowing && !groupedListRef.current && scrollTop > 2)
+    list.dataset.fadeBottom = String(overflowing && maxScroll - scrollTop > 2)
+    track.dataset.visible = String(overflowing)
+    if (!overflowing) {
+      delete track.dataset.scrolling
+      return
+    }
+    if (pulse) {
+      track.dataset.scrolling = 'true'
+      if (scrollPulseTimerRef.current !== undefined) window.clearTimeout(scrollPulseTimerRef.current)
+      scrollPulseTimerRef.current = window.setTimeout(() => {
+        scrollPulseTimerRef.current = undefined
+        if (scrollTrackRef.current !== null) delete scrollTrackRef.current.dataset.scrolling
+      }, 700)
+    }
+    const trackHeight = track.clientHeight || Math.max(0, clientHeight - 8)
+    const thumbHeight = Math.max(24, Math.min(trackHeight, Math.round((clientHeight / scrollHeight) * trackHeight)))
+    const maxOffset = Math.max(0, trackHeight - thumbHeight)
+    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0
+    const offset = Math.round(ratio * maxOffset)
+    thumb.style.height = `${thumbHeight}px`
+    thumb.style.transform = `translateY(${offset}px)`
+  }
 
   useEffect(() => directory?.store.subscribe(() => setDirectoryState(directory.store.getSnapshot())), [directory])
   useEffect(() => {
@@ -453,15 +576,57 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
   const visibleModels = offered.filter(item => modelAvailable(availability, activeHarness, item.id)
     && (!item.reasoningEfforts?.length || item.reasoningEfforts.some(level => levelAvailable(availability, activeHarness, item, level.id))))
   const models = resolveModelOrder(visibleModels, availability.appearance?.modelOrder?.[activeHarness])
-  const displayRows = useMemo(
+  const displayRows = useMemo<readonly PickerRow[]>(
     () => viewingFavorites
       ? favoriteEntries.map(entry => ({ harness: entry.harness, model: entry.model }))
       : models.map(model => ({ harness: activeHarness, model })),
     [viewingFavorites, favoriteEntries, models, activeHarness],
   )
+  const searching = searchQuery.trim() !== ''
+  const allHarnessRows = useMemo<readonly PickerRow[]>(() => {
+    if (!searching) return []
+    const rows: PickerRow[] = []
+    for (const id of harnesses) {
+      let baseModels: readonly PickerModel[]
+      if (id === 'dsh') {
+        baseModels = dshModels
+      } else {
+        const providerInfo = providers.find(provider => provider.id === id)
+        const cached = peekModels?.(id)
+        const catalogList = catalogs[id]?.models ?? (cached?.ok === true ? cached.models : undefined) ?? providerInfo?.models ?? []
+        const configured = availability.defaults?.[id]?.model ?? providerInfo?.defaultModel
+        baseModels = configured !== undefined && !catalogList.some(item => matchesModel(item, configured))
+          ? [...catalogList, { id: configured, name: configured }]
+          : catalogList
+      }
+      const visible = baseModels.filter(item => modelAvailable(availability, id, item.id)
+        && (!item.reasoningEfforts?.length || item.reasoningEfforts.some(level => levelAvailable(availability, id, item, level.id))))
+      const ordered = resolveModelOrder(visible, availability.appearance?.modelOrder?.[id])
+      for (const model of ordered) rows.push({ harness: id, model })
+    }
+    return rows
+  }, [searching, harnesses, dshModels, providers, peekModels, catalogs, availability])
+  const filteredDisplayRows = useMemo<readonly PickerRow[]>(() => {
+    if (!searching) return displayRows
+    const scored: { readonly row: PickerRow; readonly score: number; readonly index: number }[] = []
+    allHarnessRows.forEach((row, index) => {
+      const score = scoreModelSearch(row, searchQuery, harnessLabel(row.harness, t))
+      if (score > 0) scored.push({ row, score, index })
+    })
+    scored.sort((a, b) => (b.score - a.score) || (a.index - b.index))
+    return scored.map(entry => entry.row)
+  }, [searching, displayRows, allHarnessRows, searchQuery, t])
+  const groupedDisplay = useMemo(
+    () => viewingFavorites || searching
+      ? { grouped: false, groups: [] as readonly ProviderGroup[] }
+      : groupPickerRows(activeHarness, displayRows, filteredDisplayRows),
+    [viewingFavorites, searching, activeHarness, displayRows, filteredDisplayRows],
+  )
+  groupedListRef.current = groupedDisplay.grouped
+  const insightRows = searching ? filteredDisplayRows : displayRows
   const insightModels = useMemo(
-    () => displayRows.map(({ harness, model }) => insightIdentity(model, harness)),
-    [displayRows],
+    () => insightRows.map(({ harness, model }) => insightIdentity(model, harness)),
+    [insightRows],
   )
   // Cost comparisons span every offered Harness, using whichever catalog the picker already holds.
   const supportedModels = useMemo(() => harnesses.flatMap(id => {
@@ -472,18 +637,23 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     return list.map(model => insightIdentity(model, id))
   }), [harnesses, dshModels, catalogs, providers, peekModels])
   const insight = useModelInsightPreview({
-    scope: JSON.stringify([sessionId, viewingFavorites ? 'favorites' : activeHarness]),
+    scope: JSON.stringify([sessionId, searching ? 'search' : viewingFavorites ? 'favorites' : activeHarness]),
     enabled: open && preferencesReady && showModelInsights,
     loadCatalog: open,
     layout: modelInsightLayout, anchor: menuRef, t, models: insightModels, supported: supportedModels,
   })
   // Aliases that resolve to one wire model repeat a display name; those rows
   // carry their selectable id so the duplicated names stay distinguishable.
+  // When grouped by provider, only duplicates within the same provider repeat.
   const repeatedNames = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const { model } of displayRows) counts.set(model.name, (counts.get(model.name) ?? 0) + 1)
-    return new Set([...counts].filter(([, count]) => count > 1).map(([name]) => name))
-  }, [displayRows])
+    for (const { harness, model } of insightRows) {
+      const scope = groupedDisplay.grouped ? `${harness}:${resolveModelProvider(model)?.id ?? ''}` : `${harness}`
+      const key = `${scope}\0${model.name}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return new Set([...counts].filter(([, count]) => count > 1).map(([key]) => key))
+  }, [insightRows, groupedDisplay.grouped])
   const previewModel = activeHarness === 'dsh'
     ? directoryState.current?.model
     : selected.harness === activeHarness
@@ -575,6 +745,16 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
 
   useEffect(() => {
     if (!open || !preferencesReady) return
+    if (searching) {
+      for (const id of harnesses) {
+        if (id === 'dsh') {
+          if (directory && directoryState.status !== 'ready') void loadCatalog('dsh', false)
+        } else if (catalogs[id] === undefined && peekModels?.(id)?.ok !== true) {
+          void loadCatalog(id, false)
+        }
+      }
+      return
+    }
     if (viewingFavorites) {
       const targets = new Set(favoriteEntries.map(entry => entry.harness))
       for (const h of targets) void loadCatalog(h, false)
@@ -582,10 +762,10 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     }
     void loadCatalog(activeHarness, false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, activeHarness, viewingFavorites, preferencesReady])
+  }, [open, activeHarness, viewingFavorites, searching, preferencesReady])
 
   useEffect(() => {
-    if (catalog?.status === 'invalidated' || !open || !preferencesReady || !showQuota || viewingFavorites || activeHarness === 'dsh' || loadQuota === undefined) return
+    if (catalog?.status === 'invalidated' || !open || !preferencesReady || !showQuota || viewingFavorites || searching || activeHarness === 'dsh' || loadQuota === undefined) return
     let current = true
     let timer: number | undefined
     let attempts = 0
@@ -610,6 +790,7 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
 
   useEffect(() => {
     if (open) return
+    setSearchQuery('')
     if (spinTimerRef.current !== undefined) {
       window.clearTimeout(spinTimerRef.current)
       spinTimerRef.current = undefined
@@ -617,10 +798,19 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     setSpinHold(false)
   }, [open])
 
+  useEffect(() => {
+    if (!open || !preferencesReady) return
+    searchInputRef.current?.focus({ preventScroll: true })
+  }, [open, preferencesReady])
+
   useEffect(() => () => {
     if (spinTimerRef.current !== undefined) {
       window.clearTimeout(spinTimerRef.current)
       spinTimerRef.current = undefined
+    }
+    if (scrollPulseTimerRef.current !== undefined) {
+      window.clearTimeout(scrollPulseTimerRef.current)
+      scrollPulseTimerRef.current = undefined
     }
   }, [])
 
@@ -665,26 +855,48 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     const menu = menuRef.current
     if (trigger === null || menu === null) return
     const position = () => {
+      if (resizingRef.current !== null) return
       const rect = trigger.getBoundingClientRect()
+      const clearance = window.getComputedStyle(document.documentElement).getPropertyValue('--dsh-frame-top-clearance')
+      const safeTop = Math.max(8, Number.parseFloat(clearance) || 0)
+      const availableAbove = rect.top - safeTop - 8
+      const availableBelow = window.innerHeight - rect.bottom - 8
+      const maxVisibleHeight = Math.max(availableAbove, availableBelow)
+      const bucket = pickerSizeBucket(window.innerWidth, pickerLayout, pickerStyle, isDesktopApp)
+      const resolvedSize = resolveStoredPickerSize(sizeMap[bucket], {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        maxVisibleHeight,
+      })
+      if (resolvedSize !== undefined) {
+        menu.style.width = `${resolvedSize.width}px`
+        menu.style.height = `${resolvedSize.height}px`
+        menu.style.maxHeight = `${maxVisibleHeight}px`
+        menu.dataset.customSize = 'true'
+      } else {
+        menu.style.removeProperty('width')
+        menu.style.removeProperty('height')
+        menu.style.removeProperty('max-height')
+        delete menu.dataset.customSize
+      }
       const width = menu.offsetWidth
-      // The tab and gap widths match the CSS. Balance the row sizes before
-      // measuring the menu's height so a lone tab cannot spill to a new row.
+      // Account for the Favorites divider so a small set of tabs stays on one row,
+      // and only constrain the row width when tabs must wrap onto multiple rows.
       const tabCount = harnesses.length + (hasFavorites ? 1 : 0)
-      if (width > 0 && tabCount > 0 && pickerLayout === 'stacked') {
-        const capacity = Math.max(1, Math.floor((width - 20 + 4) / 40))
-        const columns = Math.ceil(tabCount / Math.ceil(tabCount / capacity))
-        menu.style.setProperty('--harness-row-width', `${columns * 40 - 4}px`)
+      if (width > 0 && tabCount > 0 && pickerLayout === 'stacked' && !searching) {
+        const balancedWidth = computeStackedHarnessRowWidth(width, tabCount, hasFavorites)
+        if (balancedWidth === undefined) menu.style.removeProperty('--harness-row-width')
+        else menu.style.setProperty('--harness-row-width', `${balancedWidth}px`)
+      } else {
+        menu.style.removeProperty('--harness-row-width')
       }
       const centered = rect.left + (rect.width - width) / 2
       const left = Math.min(Math.max(8, centered), Math.max(8, window.innerWidth - width - 8))
       // Reserve room without moving the picker once a user starts hovering,
-      // unless the information card fits beside the picker.
-      const clearance = window.getComputedStyle(document.documentElement).getPropertyValue('--dsh-frame-top-clearance')
-      const safeTop = Math.max(8, Number.parseFloat(clearance) || 0)
-      const availableAbove = rect.top - safeTop - 8
+      // unless the information card fits beside the picker or the user pinned a custom size.
       const beside = modelInsightFitsBeside({ left, right: left + width }, window.innerWidth)
-      if (showModelInsights && !beside && availableAbove >= 246) {
-        const reserved = Math.min(182, availableAbove - 174)
+      if (resolvedSize === undefined && showModelInsights && !beside && availableAbove >= 420) {
+        const reserved = Math.min(182, availableAbove - 300)
         menu.style.setProperty('--picker-height-cap', `${availableAbove - reserved}px`)
       } else {
         menu.style.removeProperty('--picker-height-cap')
@@ -697,16 +909,20 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
       menu.style.left = `${left}px`
       menu.style.top = `${top}px`
       menu.style.visibility = 'visible'
+      syncScrollbar()
     }
     position()
+    const raf = window.requestAnimationFrame(() => syncScrollbar())
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position)
     observer?.observe(menu)
+    if (listRef.current !== null) observer?.observe(listRef.current)
     window.addEventListener('resize', position)
     return () => {
+      window.cancelAnimationFrame(raf)
       observer?.disconnect()
       window.removeEventListener('resize', position)
     }
-  }, [open, catalog, activeHarness, viewingFavorites, availability, directoryState, preferencesReady, harnesses.length, hasFavorites, pickerLayout, showModelInsights])
+  }, [open, catalog, activeHarness, viewingFavorites, searching, availability, directoryState, preferencesReady, harnesses.length, hasFavorites, pickerLayout, pickerStyle, showModelInsights, searchQuery, collapsedGroups, sizeMap, isDesktopApp])
 
   useEffect(() => {
     if (!open) return
@@ -717,7 +933,14 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+      if (searchQuery !== '') {
+        event.preventDefault()
+        setSearchQuery('')
+        searchInputRef.current?.focus({ preventScroll: true })
+        return
+      }
+      setOpen(false)
     }
     document.addEventListener('mousedown', onMouseDown)
     document.addEventListener('keydown', onKeyDown)
@@ -725,7 +948,7 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
       document.removeEventListener('mousedown', onMouseDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [open])
+  }, [open, searchQuery])
 
   if (sessionId === undefined) return null
 
@@ -838,10 +1061,10 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     // level is the level to commit, not the model's default. For a non-active
     // row, the remembered per-model effort wins over the model's own default.
     const remembered = lookupRememberedEffort(effectiveEfforts, harness, model)
-    const isActiveRow = viewingFavorites
+    const isActiveRow = viewingFavorites || searching
       ? harness === selected.harness && matchesPickerModel(model, committedModel, committedProvider)
       : harness === activeHarness && matchesPickerModel(model, previewModel, previewProvider)
-    const activeEffort = viewingFavorites ? committedEffort : previewEffort
+    const activeEffort = viewingFavorites || searching ? committedEffort : previewEffort
     const preferred = (isActiveRow ? activeEffort : undefined)
       ?? remembered
       ?? model.defaultReasoningEffort
@@ -854,8 +1077,9 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
       ? hasHiddenLevel ? allowed?.[0]?.id : undefined
       : levelAvailable(availability, harness, model, preferred) ? preferred : allowed?.[0]?.id
     if (orbit) return void selectOrbit(harness, model, effort)
-    if (effort !== undefined || rememberedPickerTab !== (viewingFavorites ? 'favorites' : 'harness')) {
-      rememberSelectionMeta(harness, model, effort, viewingFavorites)
+    const fromFavorites = viewingFavorites && !searching
+    if (effort !== undefined || rememberedPickerTab !== (fromFavorites ? 'favorites' : 'harness')) {
+      rememberSelectionMeta(harness, model, effort, fromFavorites)
     }
     if (harness === 'dsh') {
       const provider = model.provider?.id
@@ -913,11 +1137,11 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     void run(`/harness ${harness} ${model.id} ${effort}`)
   }
 
-  const status = viewingFavorites
+  const status = viewingFavorites || searching
     ? 'ready'
     : activeHarness === 'dsh' ? (dshRefreshing ? 'loading' : directoryState.status) : catalog?.status
 
-  const activeQuota = !viewingFavorites && showQuota && quota?.harness === activeHarness && loadQuota !== undefined ? quota.value : undefined
+  const activeQuota = !viewingFavorites && !searching && showQuota && quota?.harness === activeHarness && loadQuota !== undefined ? quota.value : undefined
   const quotaHint = activeQuota?.status === 'unavailable' && activeQuota.reason !== undefined
     ? t(`quota.${activeQuota.reason}`)
     : activeQuota === undefined || activeQuota.status === 'ready' ? undefined : t(`quota.${activeQuota.status}`)
@@ -952,6 +1176,295 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
     const last = lastQuotaHoverRefreshAt.get(activeHarness)
     if (last !== undefined && Date.now() - last < QUOTA_HOVER_COOLDOWN_MS) return
     triggerRefresh(activeHarness)
+  }
+
+  const toggleGroup = (groupKey: string): void => {
+    insight.clear()
+    setCollapsedGroups(previous => {
+      const next = new Set(previous)
+      if (next.has(groupKey)) next.delete(groupKey)
+      else next.add(groupKey)
+      writeCollapsedGroups(next)
+      return next
+    })
+  }
+
+  const beginResize = (edge: ResizeEdge) => (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0) return
+    const menu = menuRef.current
+    const trigger = triggerRef.current
+    if (menu === null || trigger === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    insight.clear()
+    const menuRect = menu.getBoundingClientRect()
+    const triggerRect = trigger.getBoundingClientRect()
+    const clearance = window.getComputedStyle(document.documentElement).getPropertyValue('--dsh-frame-top-clearance')
+    const safeTop = Math.max(8, Number.parseFloat(clearance) || 0)
+    const availableAbove = triggerRect.top - safeTop - 8
+    const availableBelow = window.innerHeight - triggerRect.bottom - 8
+    const maxVisibleHeight = Math.max(MIN_PICKER_HEIGHT, Math.max(availableAbove, availableBelow))
+    const bucket = pickerSizeBucket(window.innerWidth, pickerLayout, pickerStyle, isDesktopApp)
+    resizingRef.current = {
+      edge,
+      startX: event.clientX,
+      startY: event.clientY,
+      startWidth: menuRect.width,
+      startHeight: menuRect.height,
+      startLeft: menuRect.left,
+      startBottom: menuRect.bottom,
+      safeTop,
+      maxVisibleHeight,
+      bucket,
+      width: menuRect.width,
+      height: menuRect.height,
+    }
+    menu.dataset.resizing = 'true'
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  }
+
+  const moveResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const active = resizingRef.current
+    const menu = menuRef.current
+    if (active === null || menu === null) return
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const maxW = Math.max(MIN_PICKER_WIDTH, Math.min(vw - 16, Math.floor(vw * MAX_PICKER_WIDTH_RATIO)))
+    const maxH = Math.max(MIN_PICKER_HEIGHT, Math.min(active.maxVisibleHeight, Math.floor(vh * MAX_PICKER_HEIGHT_RATIO)))
+    let nextW = active.startWidth
+    let nextH = active.startHeight
+    let nextLeft = active.startLeft
+    const dx = event.clientX - active.startX
+    const dy = event.clientY - active.startY
+    if (active.edge === 'right' || active.edge === 'top-right') {
+      nextW = Math.min(maxW, Math.max(MIN_PICKER_WIDTH, Math.round(active.startWidth + dx)))
+      nextLeft = Math.min(Math.max(8, active.startLeft), Math.max(8, vw - nextW - 8))
+    } else if (active.edge === 'left' || active.edge === 'top-left') {
+      nextW = Math.min(maxW, Math.max(MIN_PICKER_WIDTH, Math.round(active.startWidth - dx)))
+      const rightEdge = active.startLeft + active.startWidth
+      nextLeft = Math.min(Math.max(8, rightEdge - nextW), Math.max(8, vw - nextW - 8))
+    }
+    if (active.edge === 'top' || active.edge === 'top-left' || active.edge === 'top-right') {
+      nextH = Math.min(maxH, Math.max(MIN_PICKER_HEIGHT, Math.round(active.startHeight - dy)))
+    }
+    const nextTop = Math.min(
+      Math.max(active.safeTop, active.startBottom - nextH),
+      Math.max(8, vh - nextH - 8),
+    )
+    active.width = nextW
+    active.height = nextH
+    menu.style.width = `${nextW}px`
+    menu.style.height = `${nextH}px`
+    menu.style.maxHeight = `${active.maxVisibleHeight}px`
+    menu.style.left = `${nextLeft}px`
+    menu.style.top = `${nextTop}px`
+    menu.dataset.customSize = 'true'
+    syncScrollbar()
+  }
+
+  const endResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const active = resizingRef.current
+    if (active === null) return
+    resizingRef.current = null
+    if (menuRef.current !== null) delete menuRef.current.dataset.resizing
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture?.(event.pointerId)
+    }
+    const vw = Math.max(1, window.innerWidth)
+    const vh = Math.max(1, window.innerHeight)
+    const ratio: PickerSizeRatio = {
+      widthRatio: Number((active.width / vw).toFixed(4)),
+      heightRatio: Number((active.height / vh).toFixed(4)),
+    }
+    writePickerSizeRatio(active.bucket, ratio)
+    setSizeMap(previous => ({ ...previous, [active.bucket]: ratio }))
+  }
+
+  const resetResize = (): void => {
+    const bucket = pickerSizeBucket(window.innerWidth, pickerLayout, pickerStyle, isDesktopApp)
+    writePickerSizeRatio(bucket, undefined)
+    setSizeMap(previous => {
+      if (!(bucket in previous)) return previous
+      const next = { ...previous }
+      delete next[bucket]
+      return next
+    })
+  }
+
+  const onScrollTrackPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0 || event.target !== scrollTrackRef.current) return
+    const list = listRef.current
+    const track = scrollTrackRef.current
+    const thumb = scrollThumbRef.current
+    if (list === null || track === null || thumb === null) return
+    const maxScroll = list.scrollHeight - list.clientHeight
+    if (maxScroll <= 1) return
+    event.preventDefault()
+    event.stopPropagation()
+    const trackRect = track.getBoundingClientRect()
+    const thumbHeight = thumb.offsetHeight || 24
+    const maxOffset = Math.max(1, trackRect.height - thumbHeight)
+    const targetOffset = Math.min(maxOffset, Math.max(0, event.clientY - trackRect.top - thumbHeight / 2))
+    list.scrollTop = Math.round((targetOffset / maxOffset) * maxScroll)
+    syncScrollbar()
+  }
+
+  const onScrollThumbPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0) return
+    const list = listRef.current
+    const track = scrollTrackRef.current
+    const thumb = scrollThumbRef.current
+    if (list === null || track === null || thumb === null) return
+    const maxScroll = list.scrollHeight - list.clientHeight
+    if (maxScroll <= 1) return
+    event.preventDefault()
+    event.stopPropagation()
+    const trackHeight = track.clientHeight || Math.max(1, list.clientHeight - 8)
+    const thumbHeight = thumb.offsetHeight || 24
+    scrollDragRef.current = {
+      startY: event.clientY,
+      startScrollTop: list.scrollTop,
+      maxScroll,
+      maxOffset: Math.max(1, trackHeight - thumbHeight),
+    }
+    track.dataset.dragging = 'true'
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  }
+
+  const onScrollThumbPointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = scrollDragRef.current
+    const list = listRef.current
+    if (drag === null || list === null) return
+    const dy = event.clientY - drag.startY
+    list.scrollTop = Math.min(drag.maxScroll, Math.max(0, drag.startScrollTop + (dy / drag.maxOffset) * drag.maxScroll))
+    syncScrollbar()
+  }
+
+  const onScrollThumbPointerUp = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (scrollDragRef.current === null) return
+    scrollDragRef.current = null
+    if (scrollTrackRef.current !== null) delete scrollTrackRef.current.dataset.dragging
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture?.(event.pointerId)
+    }
+  }
+
+  const isRowActive = (rowHarness: HarnessId, model: PickerModel): boolean => viewingFavorites || searching
+    ? rowHarness === selected.harness && matchesPickerModel(model, committedModel, committedProvider)
+    : matchesPickerModel(model, previewModel, previewProvider)
+
+  const renderModelRow = ({ harness: rowHarness, model }: PickerRow, groupName?: string) => {
+    const offeredLevels = (model.reasoningEfforts ?? []).filter(level => levelAvailable(availability, rowHarness, model, level.id))
+    const levels = rowHarness === 'kimi'
+      ? offeredLevels.map(level => ({ ...level, name: effortLabel(level.id, t, level.name) })) : offeredLevels
+    const active = isRowActive(rowHarness, model)
+    const provider = resolveModelProvider(model)
+    const repeatScope = groupedDisplay.grouped ? `${rowHarness}:${provider?.id ?? ''}` : `${rowHarness}`
+    const isRepeated = repeatedNames.has(`${repeatScope}\0${model.name}`)
+    const providerLabel = !groupedDisplay.grouped && rowHarness === 'dsh' && dshGroups.length > 1 ? model.provider?.name : undefined
+    const rawDescription = groupName !== undefined && model.description !== undefined && sameLabel(model.description, groupName)
+      ? undefined
+      : model.description
+    const candidate = providerLabel ?? (isRepeated
+      ? model.id
+      : rawDescription ?? model.resolvedModel)
+    // A meta line repeating the display name tells the user nothing;
+    // when no Harness metadata applies, fall back to Model Insights description.
+    const primaryMeta = candidate !== undefined && (providerLabel !== undefined || !sameLabel(candidate, model.name))
+      ? candidate
+      : undefined
+    const meta = pickerStyle === 'compact'
+      ? (searching ? providerLabel ?? (isRepeated ? model.id : undefined) : (isRepeated ? model.id : undefined))
+      : (primaryMeta ?? insight.describeModel(insightIdentity(model, rowHarness)))
+    const key = model.provider === undefined
+      ? `${rowHarness}:${model.id}`
+      : JSON.stringify([rowHarness, model.provider.id, model.id])
+    const icon = modelIconFor(model, rowHarness)
+    const favorited = isFavorited(rowHarness, model)
+    const remembered = lookupRememberedEffort(effectiveEfforts, rowHarness, model)
+    const preferredEffort = active
+      ? (viewingFavorites || searching ? committedEffort : previewEffort) ?? remembered ?? model.defaultReasoningEffort
+      : remembered ?? model.defaultReasoningEffort
+    const sliderValue = rowHarness === 'kimi' && !levels.some(level => level.id === preferredEffort)
+      ? model.defaultReasoningEffort : preferredEffort
+    const fixedEffort = rowHarness === 'kimi' && levels.length === 1 ? levels[0]?.id
+      : levels.length < 2 && rowHarness === 'cursor' && model.defaultReasoningEffort !== undefined
+      ? model.defaultReasoningEffort
+      : undefined
+    const showHarnessBadge = viewingFavorites || searching
+    const hasFoot = levels.length >= 2 || fixedEffort !== undefined || showHarnessBadge
+    const preview = () => insight.preview(key, {
+      ...insightIdentity(model, rowHarness), name: model.name, icon,
+      ...(rowHarness === 'kimi' ? { kimi: model } : {}),
+    })
+    return (
+      <div key={key} className={css.modelRow} data-active={active} data-favorited={favorited} data-in-favorites={viewingFavorites} data-in-search={searching}
+        onPointerEnter={event => { if (event.pointerType === 'mouse' && event.buttons === 0 && !busy) preview() }}
+        onPointerLeave={insight.leave} onPointerDown={insight.clear}>
+        <button
+          type="button"
+          className={css.modelButton}
+          data-model-id={model.id}
+          title={showModelInsights ? undefined : model.id}
+          aria-describedby={insight.describedKey === key ? insight.id : undefined}
+          disabled={busy}
+          onFocus={event => { if (event.currentTarget.matches(':focus-visible')) preview() }}
+          onBlur={insight.clear}
+          onKeyDown={event => {
+            if (insight.describedKey !== key || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
+            event.preventDefault()
+            insight.cycleMetric(event.key === 'ArrowRight' ? 1 : -1)
+          }}
+          onClick={() => chooseModel(rowHarness, model)}
+        >
+          <Mark svg={icon} className={css.modelMark} />
+          <span className={css.modelCopy}>
+            <span className={css.modelName}>{model.name}</span>
+            {meta === undefined ? null : <span className={css.modelMeta} title={meta}>{meta}</span>}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={css.favoriteBtn}
+          data-favorited={favorited}
+          aria-label={t(favorited ? 'menu.favoriteRemove' : 'menu.favoriteAdd')}
+          aria-pressed={favorited}
+          title={t(favorited ? 'menu.favoriteRemove' : 'menu.favoriteAdd')}
+          disabled={busy}
+          onPointerDown={event => { event.stopPropagation() }}
+          onClick={event => {
+            event.stopPropagation()
+            toggleFavorite(rowHarness, model)
+          }}
+        >
+          <Mark svg={favorited ? STAR_FILLED_SVG : STAR_OUTLINE_SVG} className={css.favoriteIcon} />
+        </button>
+        {!hasFoot ? null : (
+          <div className={css.modelFoot}>
+            {showHarnessBadge ? (
+              <span className={css.favoriteHarness} data-favorite-harness={rowHarness}>
+                <Mark svg={harnessIcon(rowHarness)} className={css.favoriteHarnessMark} />
+                <span className={css.favoriteHarnessLabel}>{harnessLabel(rowHarness, t)}</span>
+              </span>
+            ) : null}
+            {levels.length >= 2 ? (
+              <EffortSlider
+                levels={levels}
+                label={t('menu.effort')}
+                value={sliderValue}
+                disabled={busy}
+                onCommit={effort => chooseEffort(rowHarness, model, effort)}
+              />
+            ) : fixedEffort !== undefined ? (
+              <span className={css.effortBadge} data-effort-tone={effortTone(fixedEffort)}>
+                {fixedEffort === 'on' && model.nativeFeatures?.includes('always_thinking')
+                  ? t('insight.always_thinking') : effortLabel(fixedEffort, t)}
+              </span>
+            ) : null}
+          </div>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -994,175 +1507,212 @@ export function SharedModelPicker({ locked, sessionId, projection, conversation,
           className={css.menu}
           style={MEASURE_STYLE}
           data-picker-layout={pickerLayout}
+          data-picker-style={pickerStyle}
+          data-searching={searching}
           role="dialog"
           aria-label={t('menu.title')}
         >
+          <div
+            className={`${css.resizeHandle} ${css.resizeTop}`}
+            data-resize-handle="top"
+            title={t('menu.resizeHandle')}
+            onPointerDown={beginResize('top')}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            onDoubleClick={resetResize}
+          />
+          <div
+            className={`${css.resizeHandle} ${css.resizeLeft}`}
+            data-resize-handle="left"
+            title={t('menu.resizeHandle')}
+            onPointerDown={beginResize('left')}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            onDoubleClick={resetResize}
+          />
+          <div
+            className={`${css.resizeHandle} ${css.resizeRight}`}
+            data-resize-handle="right"
+            title={t('menu.resizeHandle')}
+            onPointerDown={beginResize('right')}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            onDoubleClick={resetResize}
+          />
+          <div
+            className={`${css.resizeHandle} ${css.resizeTopLeft}`}
+            data-resize-handle="top-left"
+            title={t('menu.resizeHandle')}
+            onPointerDown={beginResize('top-left')}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            onDoubleClick={resetResize}
+          />
+          <div
+            className={`${css.resizeHandle} ${css.resizeTopRight}`}
+            data-resize-handle="top-right"
+            title={t('menu.resizeHandle')}
+            onPointerDown={beginResize('top-right')}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            onDoubleClick={resetResize}
+          />
           <div className={css.pickerBody}>
-            <div className={css.harnessPane}>
-              <div className={css.harnessRow} role="tablist" aria-label={t('menu.harness')} aria-orientation={pickerLayout === 'sidebar' ? 'vertical' : 'horizontal'}>
-                {preferencesReady && hasFavorites ? (
-                  <>
-                    <Tooltip label={t('menu.favorites')} side={pickerLayout === 'sidebar' ? 'right' : 'top'} portal>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={viewingFavorites}
-                        aria-label={t('menu.favorites')}
-                        className={css.harnessTab}
-                        data-active={viewingFavorites}
-                        data-favorites-tab="true"
-                        disabled={busy}
-                        onClick={() => chooseTab('favorites')}
-                      >
-                        <Mark svg={STAR_FILLED_SVG} className={css.favoriteTabMark} />
-                      </button>
-                    </Tooltip>
-                    <span className={css.harnessDivider} aria-hidden="true" />
-                  </>
-                ) : null}
-                {(preferencesReady ? harnesses : []).map(id => {
-                  const label = harnessLabel(id, t)
-                  const tabActive = !viewingFavorites && id === activeHarness
-                  return (
-                    <Tooltip key={id} label={label} side={pickerLayout === 'sidebar' ? 'right' : 'top'} portal>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={tabActive}
-                        aria-label={label}
-                        className={css.harnessTab}
-                        data-active={tabActive}
-                        disabled={busy}
-                        onClick={() => chooseTab(id)}
-                      >
-                        <Mark svg={harnessIcon(id)} className={css.harnessMark} />
-                      </button>
-                    </Tooltip>
-                  )
-                })}
-              </div>
-            </div>
-            <div className={css.modelPane}>
-              {error === null ? null : <div className={css.error} role="status">{error}</div>}
-              {!viewingFavorites && catalog?.status === 'error' ? (
-                <div className={css.error} role="status">{catalog.error ?? t('catalog.error')}</div>
-              ) : null}
-              <div className={css.list} onScroll={insight.clear}>
-                {!preferencesReady || (!viewingFavorites && displayRows.length === 0 && status === 'loading')
-                  ? <div className={css.status} role="status">{t('catalog.loading')}</div>
-                  : displayRows.length === 0 && (viewingFavorites || status !== 'error')
-                  ? viewingFavorites
-                    ? <div className={css.status}>{t('menu.favoritesEmpty')}</div>
-                    : isAcpHarness(activeHarness) && offered.length === 0 && status === 'ready'
-                      ? <button type="button" className={css.modelButton} disabled={busy}
-                        onClick={() => { if (orbit) return void selectOrbit(activeHarness); void run(`/harness ${activeHarness} @native @native`).then(ok => { if (ok) setOpen(false) }) }}>{t('manage.modelNative')}</button>
-                      : <div className={css.status}>{t('catalog.empty')}</div>
-                  : displayRows.map(({ harness: rowHarness, model }) => {
-                    const offeredLevels = (model.reasoningEfforts ?? []).filter(level => levelAvailable(availability, rowHarness, model, level.id))
-                    const levels = rowHarness === 'kimi'
-                      ? offeredLevels.map(level => ({ ...level, name: effortLabel(level.id, t, level.name) })) : offeredLevels
-                    const active = viewingFavorites
-                      ? rowHarness === selected.harness && matchesPickerModel(model, committedModel, committedProvider)
-                      : matchesPickerModel(model, previewModel, previewProvider)
-                    const providerLabel = rowHarness === 'dsh' && dshGroups.length > 1 ? model.provider?.name : undefined
-                    const candidate = providerLabel ?? (repeatedNames.has(model.name)
-                      ? model.id
-                      : model.description ?? model.resolvedModel)
-                    // A meta line repeating the display name tells the user nothing;
-                    // when no Harness metadata applies, fall back to Model Insights description.
-                    const primaryMeta = candidate !== undefined && (providerLabel !== undefined || !sameLabel(candidate, model.name))
-                      ? candidate
-                      : undefined
-                    const meta = primaryMeta ?? insight.describeModel(insightIdentity(model, rowHarness))
-                    const key = model.provider === undefined
-                      ? `${rowHarness}:${model.id}`
-                      : JSON.stringify([rowHarness, model.provider.id, model.id])
-                    const icon = modelIconFor(model, rowHarness)
-                    const favorited = isFavorited(rowHarness, model)
-                    const remembered = lookupRememberedEffort(effectiveEfforts, rowHarness, model)
-                    const preferredEffort = active
-                      ? (viewingFavorites ? committedEffort : previewEffort) ?? remembered ?? model.defaultReasoningEffort
-                      : remembered ?? model.defaultReasoningEffort
-                    const sliderValue = rowHarness === 'kimi' && !levels.some(level => level.id === preferredEffort)
-                      ? model.defaultReasoningEffort : preferredEffort
-                    const fixedEffort = rowHarness === 'kimi' && levels.length === 1 ? levels[0]?.id
-                      : levels.length < 2 && rowHarness === 'cursor' && model.defaultReasoningEffort !== undefined
-                      ? model.defaultReasoningEffort
-                      : undefined
-                    const hasFoot = levels.length >= 2 || fixedEffort !== undefined || viewingFavorites
-                    const preview = () => insight.preview(key, {
-                      ...insightIdentity(model, rowHarness), name: model.name, icon,
-                      ...(rowHarness === 'kimi' ? { kimi: model } : {}),
-                    })
+            {searching ? null : (
+              <div className={css.harnessPane}>
+                <div className={css.harnessRow} role="tablist" aria-label={t('menu.harness')} aria-orientation={pickerLayout === 'sidebar' ? 'vertical' : 'horizontal'}>
+                  {preferencesReady && hasFavorites ? (
+                    <>
+                      <Tooltip label={t('menu.favorites')} side={pickerLayout === 'sidebar' ? 'right' : 'top'} portal>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={viewingFavorites}
+                          aria-label={t('menu.favorites')}
+                          className={css.harnessTab}
+                          data-active={viewingFavorites}
+                          data-favorites-tab="true"
+                          disabled={busy}
+                          onClick={() => chooseTab('favorites')}
+                        >
+                          <Mark svg={STAR_FILLED_SVG} className={css.favoriteTabMark} />
+                        </button>
+                      </Tooltip>
+                      <span className={css.harnessDivider} aria-hidden="true" />
+                    </>
+                  ) : null}
+                  {(preferencesReady ? harnesses : []).map(id => {
+                    const label = harnessLabel(id, t)
+                    const tabActive = !viewingFavorites && id === activeHarness
                     return (
-                      <div key={key} className={css.modelRow} data-active={active} data-favorited={favorited} data-in-favorites={viewingFavorites}
-                        onPointerEnter={event => { if (event.pointerType === 'mouse' && event.buttons === 0 && !busy) preview() }}
-                        onPointerLeave={insight.leave} onPointerDown={insight.clear}>
+                      <Tooltip key={id} label={label} side={pickerLayout === 'sidebar' ? 'right' : 'top'} portal>
                         <button
                           type="button"
-                          className={css.modelButton}
-                          data-model-id={model.id}
-                          title={showModelInsights ? undefined : model.id}
-                          aria-describedby={insight.describedKey === key ? insight.id : undefined}
+                          role="tab"
+                          aria-selected={tabActive}
+                          aria-label={label}
+                          className={css.harnessTab}
+                          data-active={tabActive}
                           disabled={busy}
-                          onFocus={event => { if (event.currentTarget.matches(':focus-visible')) preview() }}
-                          onBlur={insight.clear}
-                          onKeyDown={event => {
-                            if (insight.describedKey !== key || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
-                            event.preventDefault()
-                            insight.cycleMetric(event.key === 'ArrowRight' ? 1 : -1)
-                          }}
-                          onClick={() => chooseModel(rowHarness, model)}
+                          onClick={() => chooseTab(id)}
                         >
-                          <Mark svg={icon} className={css.modelMark} />
-                          <span className={css.modelCopy}>
-                            <span className={css.modelName}>{model.name}</span>
-                            {meta === undefined ? null : <span className={css.modelMeta} title={meta}>{meta}</span>}
-                          </span>
+                          <Mark svg={harnessIcon(id)} className={css.harnessMark} />
                         </button>
-                        <button
-                          type="button"
-                          className={css.favoriteBtn}
-                          data-favorited={favorited}
-                          aria-label={t(favorited ? 'menu.favoriteRemove' : 'menu.favoriteAdd')}
-                          aria-pressed={favorited}
-                          title={t(favorited ? 'menu.favoriteRemove' : 'menu.favoriteAdd')}
-                          disabled={busy}
-                          onPointerDown={event => { event.stopPropagation() }}
-                          onClick={event => {
-                            event.stopPropagation()
-                            toggleFavorite(rowHarness, model)
-                          }}
-                        >
-                          <Mark svg={favorited ? STAR_FILLED_SVG : STAR_OUTLINE_SVG} className={css.favoriteIcon} />
-                        </button>
-                        {!hasFoot ? null : (
-                          <div className={css.modelFoot}>
-                            {viewingFavorites ? (
-                              <span className={css.favoriteHarness} data-favorite-harness={rowHarness}>
-                                <Mark svg={harnessIcon(rowHarness)} className={css.favoriteHarnessMark} />
-                                <span className={css.favoriteHarnessLabel}>{harnessLabel(rowHarness, t)}</span>
-                              </span>
-                            ) : null}
-                            {levels.length >= 2 ? (
-                              <EffortSlider
-                                levels={levels}
-                                label={t('menu.effort')}
-                                value={sliderValue}
-                                disabled={busy}
-                                onCommit={effort => chooseEffort(rowHarness, model, effort)}
-                              />
-                            ) : fixedEffort !== undefined ? (
-                              <span className={css.effortBadge} data-effort-tone={effortTone(fixedEffort)}>
-                                {fixedEffort === 'on' && model.nativeFeatures?.includes('always_thinking')
-                                  ? t('insight.always_thinking') : effortLabel(fixedEffort, t)}
-                              </span>
-                            ) : null}
-                          </div>
-                        )}
-                      </div>
+                      </Tooltip>
                     )
                   })}
+                </div>
+              </div>
+            )}
+            <div className={css.modelPane}>
+              {error === null ? null : <div className={css.error} role="status">{error}</div>}
+              {!viewingFavorites && !searching && catalog?.status === 'error' ? (
+                <div className={css.error} role="status">{catalog.error ?? t('catalog.error')}</div>
+              ) : null}
+              {preferencesReady ? (
+                <div className={css.searchBar} data-picker-search="true" data-active={searching}>
+                  <Mark svg={SEARCH_SVG} className={css.searchIcon} />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    role="searchbox"
+                    className={css.searchInput}
+                    value={searchQuery}
+                    placeholder={t('menu.searchPlaceholder')}
+                    aria-label={t('menu.searchPlaceholder')}
+                    disabled={busy}
+                    onChange={event => {
+                      insight.clear()
+                      setSearchQuery(event.target.value)
+                    }}
+                  />
+                  {searchQuery === '' ? null : (
+                    <button
+                      type="button"
+                      className={css.searchClear}
+                      aria-label={t('menu.searchClear')}
+                      title={t('menu.searchClear')}
+                      onClick={() => {
+                        setSearchQuery('')
+                        searchInputRef.current?.focus({ preventScroll: true })
+                      }}
+                    >
+                      <Mark svg={CLEAR_SVG} className={css.searchClearIcon} />
+                    </button>
+                  )}
+                </div>
+              ) : null}
+              <div className={css.listViewport}>
+                <div
+                  ref={listRef}
+                  className={css.list}
+                  onScroll={() => {
+                    insight.clear()
+                    syncScrollbar(true)
+                  }}
+                >
+                  {!preferencesReady || (!viewingFavorites && !searching && displayRows.length === 0 && status === 'loading')
+                    ? <div className={css.status} role="status">{t('catalog.loading')}</div>
+                    : !searching && displayRows.length === 0 && (viewingFavorites || status !== 'error')
+                    ? viewingFavorites
+                      ? <div className={css.status}>{t('menu.favoritesEmpty')}</div>
+                      : isAcpHarness(activeHarness) && offered.length === 0 && status === 'ready'
+                        ? <button type="button" className={css.modelButton} disabled={busy}
+                          onClick={() => { if (orbit) return void selectOrbit(activeHarness); void run(`/harness ${activeHarness} @native @native`).then(ok => { if (ok) setOpen(false) }) }}>{t('manage.modelNative')}</button>
+                        : <div className={css.status}>{t('catalog.empty')}</div>
+                    : filteredDisplayRows.length === 0
+                    ? <div className={css.status} role="status">{t('menu.searchNoMatch')}</div>
+                    : groupedDisplay.grouped
+                    ? groupedDisplay.groups.map(group => {
+                      const collapsed = collapsedGroups.has(group.key)
+                      const hasActive = group.rows.some(row => isRowActive(row.harness, row.model))
+                      return (
+                        <div key={group.key} className={css.providerGroup} data-provider-group={group.id} data-collapsed={collapsed}>
+                          <button
+                            type="button"
+                            className={css.providerHeader}
+                            aria-expanded={!collapsed}
+                            aria-label={t('menu.providerGroupToggle').replace('{name}', group.name)}
+                            data-has-active={hasActive}
+                            onClick={() => toggleGroup(group.key)}
+                          >
+                            <Mark svg={CHEVRON_SVG} className={css.providerChevron} />
+                            <span className={css.providerName} title={group.name}>{group.name}</span>
+                            {hasActive ? <span className={css.providerActiveDot} aria-hidden="true" /> : null}
+                            <span className={css.providerCount}>{group.rows.length}</span>
+                          </button>
+                          {collapsed ? null : (
+                            <div className={css.providerRows}>
+                              {group.rows.map(row => renderModelRow(row, group.name))}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })
+                    : filteredDisplayRows.map(row => renderModelRow(row))}
+                </div>
+                <div
+                  ref={scrollTrackRef}
+                  className={css.scrollbarTrack}
+                  data-picker-scrollbar="true"
+                  aria-hidden="true"
+                  onPointerDown={onScrollTrackPointerDown}
+                >
+                  <div
+                    ref={scrollThumbRef}
+                    className={css.scrollbarThumb}
+                    data-picker-scrollbar-thumb="true"
+                    onPointerDown={onScrollThumbPointerDown}
+                    onPointerMove={onScrollThumbPointerMove}
+                    onPointerUp={onScrollThumbPointerUp}
+                    onPointerCancel={onScrollThumbPointerUp}
+                  />
+                </div>
               </div>
             </div>
           </div>

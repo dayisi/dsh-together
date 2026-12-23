@@ -37,6 +37,31 @@
 - 中英文档成对维护：改完 `README.md` / `README.zh.md` 后，在仓库根执行
   `node --import tsx/esm scripts/verify-translation-pairing.ts --write plugins/dsh-together/README.md`
   重新记录配对哈希（该脚本只读上游工作区，写本目录的 `README.i18n.yaml`）。Agent Note 同样保持中英成对并更新各自的 `.i18n.yaml`。
+- **GitHub Release 说明规范（必选）**：每次发布新版本都必须通过 `pnpm run release -- --notes-file <path>`（或 `--notes`）提供条理清晰的中文 Release Notes，不得只用裸 commit 列表；凡是与 GitHub Issue 或 PR 相关的变更，必须引用对应的完整链接（如 `[#10](https://github.com/shkzhang/dsh-together/issues/10)`、`[#8](https://github.com/shkzhang/dsh-together/pull/8)`）。统一使用以下模板（按本次实际变更保留非空章节）：
+  ```markdown
+  ## 本次更新概览
+  - 一句话概括本版本核心变化
+
+  ## 新增与优化
+  - **模块名**：清晰描述变更要点（关联 [#编号](https://github.com/shkzhang/dsh-together/issues/编号)）
+
+  ## 架构与扩展
+  - **模块名**：对外 API、插件拆分或扩展机制变更
+
+  ## 问题修复
+  - **模块名**：修复现象与根因说明（关联 PR [#编号](https://github.com/shkzhang/dsh-together/pull/编号)）
+
+  ## 安装方式
+  ```sh
+  dsh plugin add dsh-harness-together
+  ```
+  或下载本页附件 `dsh-harness-together-<version>.tgz` 离线安装：
+  ```sh
+  dsh plugin add ./dsh-harness-together-<version>.tgz
+  ```
+
+  **Full Changelog**: https://github.com/shkzhang/dsh-together/compare/v<prev>...v<version>
+  ```
 
 ## 约定
 

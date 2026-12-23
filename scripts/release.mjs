@@ -82,6 +82,7 @@ function parseArgs(argv) {
     allowBranch: false,
     otp: null,
     notes: null,
+    notesFile: null,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -96,6 +97,7 @@ function parseArgs(argv) {
           '  --auto-commit            Auto-commit dirty working tree with a default chore message',
           '  --otp <code>             Pass 2FA one-time password to npm publish',
           '  --notes <markdown>       Custom GitHub Release notes body',
+          '  --notes-file <path>      Read custom GitHub Release notes body from a Markdown file',
           '  --skip-npm               Skip npm publish (only push GitHub + GitHub Release)',
           '  --skip-github-release    Skip GitHub Release creation/upload',
           '  --allow-branch           Allow releasing from a branch other than main',
@@ -124,6 +126,10 @@ function parseArgs(argv) {
       opts.otp = arg.slice('--otp='.length)
     } else if (arg === '--notes') {
       opts.notes = argv[++i] ?? fail('Missing value after --notes')
+    } else if (arg === '--notes-file') {
+      opts.notesFile = argv[++i] ?? fail('Missing value after --notes-file')
+    } else if (arg.startsWith('--notes-file=')) {
+      opts.notesFile = arg.slice('--notes-file='.length)
     } else if (arg === '--current') {
       opts.bumpOrVersion = 'current'
     } else if (!arg.startsWith('-') && !opts.bumpOrVersion) {
@@ -400,7 +406,10 @@ async function main() {
 
     // 7. Create or update GitHub Release + upload .tgz asset
     if (!opts.skipGithubRelease) {
-      const notesBody = generateReleaseNotes(pkgName, targetVersion, prevTag, opts.notes)
+      const customNotes = opts.notesFile
+        ? readFileSync(resolve(ROOT, opts.notesFile), 'utf8').trim()
+        : opts.notes
+      const notesBody = generateReleaseNotes(pkgName, targetVersion, prevTag, customNotes)
       log('release', `Publishing GitHub Release ${targetTag} on ${owner}/${repo}...`)
 
       let releaseRes = await githubApi(

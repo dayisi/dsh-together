@@ -1,7 +1,7 @@
 /** Visual choices shared by all routed conversations. */
 import type { ReactNode } from 'react'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
-import { MODEL_INSIGHT_LAYOUTS, resolveAppearance } from '../appearance.ts'
+import { MODEL_INSIGHT_LAYOUTS, PICKER_STYLES, resolveAppearance } from '../appearance.ts'
 import type { FederatedHarnessKey } from './locales.ts'
 import { QuotaGraphic, type QuotaStyle } from './HarnessQuota.tsx'
 import { harnessRunMark } from './RunMark.tsx'
@@ -39,6 +39,33 @@ function LayoutPreview({ layout }: { readonly layout: 'stacked' | 'sidebar' }) {
     <span className={css.layoutHarnesses}><i /><i /><i /></span>
     <span className={css.layoutModels}><i /><i /><i /></span>
   </span>
+}
+
+function PickerStylePreview({ style }: { readonly style: typeof PICKER_STYLES[number] }) {
+  return <svg viewBox="0 0 56 36" width="56" height="36" aria-hidden="true" className={css.insightPreview} data-preview-style={style}>
+    <rect x="0.5" y="0.5" width="55" height="35" rx="5" className={css.previewFrame} />
+    {style === 'standard' ? <>
+      <rect x="5" y="5" width="46" height="12" rx="3" className={css.previewRow} />
+      <path d="M9 9.5h18" className={css.previewFocus} />
+      <path d="M9 13.5h12" className={css.previewInk} />
+      <circle cx="42" cy="13.5" r="1.4" className={css.previewDot} />
+      <circle cx="46" cy="13.5" r="1.4" className={css.previewFocus} />
+      <path d="M9 23h16" className={css.previewInk} />
+      <path d="M9 27h10" className={css.previewInk} />
+      <circle cx="42" cy="27" r="1.4" className={css.previewDot} />
+      <circle cx="46" cy="27" r="1.4" className={css.previewDot} />
+    </> : <>
+      <rect x="5" y="4.5" width="46" height="6.5" rx="2" className={css.previewRow} />
+      <path d="M9 7.8h17" className={css.previewFocus} />
+      <circle cx="44" cy="7.8" r="1.3" className={css.previewFocus} />
+      <path d="M9 15.2h20" className={css.previewInk} />
+      <circle cx="44" cy="15.2" r="1.3" className={css.previewDot} />
+      <path d="M9 22.2h15" className={css.previewInk} />
+      <circle cx="44" cy="22.2" r="1.3" className={css.previewDot} />
+      <path d="M9 29.2h18" className={css.previewInk} />
+      <circle cx="44" cy="29.2" r="1.3" className={css.previewDot} />
+    </>}
+  </svg>
 }
 
 function InsightLayoutPreview({ layout }: { readonly layout: typeof MODEL_INSIGHT_LAYOUTS[number] }) {
@@ -85,6 +112,9 @@ export function HarnessAppearancePanel({ model, t }: { readonly model: HarnessSe
     <Options title={t('appearance.pickerLayout')} value={value.pickerLayout} disabled={disabled}
       options={(['sidebar', 'stacked'] as const).map(id => ({ id, name: t(`appearance.${id}`), preview: <LayoutPreview layout={id} /> }))}
       select={pickerLayout => { model.save({ appearance: { pickerLayout } }) }} />
+    <Options title={t('appearance.pickerStyle')} value={value.pickerStyle} disabled={disabled}
+      options={PICKER_STYLES.map(id => ({ id, name: t(`appearance.${id}`), preview: <PickerStylePreview style={id} /> }))}
+      select={pickerStyle => { model.save({ appearance: { pickerStyle } }) }} />
     <div className={rows.row}>
       <span className={rows.rowText}><span className={rows.rowTitle}>{t('appearance.showModelInsights')}</span></span>
       <Switch checked={value.showModelInsights} disabled={disabled} label={t('appearance.showModelInsights')}

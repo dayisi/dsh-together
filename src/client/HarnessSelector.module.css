@@ -83,8 +83,8 @@
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  width: min(clamp(280px, 34vw, 320px), calc(100vw - 16px));
-  max-height: min(416px, calc(100dvh - 16px), var(--picker-height-cap, 416px));
+  width: min(clamp(328px, 32vw, 392px), calc(100vw - 16px));
+  max-height: min(540px, calc(100dvh - 24px), var(--picker-height-cap, 540px));
   overflow: hidden;
   border: 0;
   border-radius: 20px;
@@ -92,6 +92,83 @@
   backdrop-filter: var(--dsw-menu-backdrop-filter);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  --dsh-scrollbar-width: 6px;
+  --picker-scrollbar-track-hover: color-mix(in srgb, var(--dsw-alias-label-primary, #1f2329) 5%, transparent);
+  --picker-scrollbar-thumb: color-mix(in srgb, var(--dsw-alias-label-primary, #1f2329) 18%, transparent);
+  --picker-scrollbar-thumb-scrolling: color-mix(in srgb, var(--dsw-alias-label-primary, #1f2329) 30%, transparent);
+  --picker-scrollbar-thumb-hover: color-mix(in srgb, var(--dsw-alias-label-primary, #1f2329) 42%, transparent);
+  --picker-scrollbar-thumb-active: color-mix(in srgb, var(--dsw-alias-label-primary, #1f2329) 54%, transparent);
+}
+
+.menu[data-resizing='true'] {
+  user-select: none;
+}
+
+.resizeHandle {
+  position: absolute;
+  z-index: 6;
+  touch-action: none;
+}
+
+.resizeTop {
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.resizeLeft {
+  top: 14px;
+  bottom: 14px;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.resizeRight {
+  top: 14px;
+  bottom: 14px;
+  right: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.resizeTopLeft {
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.resizeTopRight {
+  top: 0;
+  right: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+
+.resizeTopRight::after {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-top: 1.5px solid color-mix(in srgb, var(--dsw-alias-label-tertiary) 55%, transparent);
+  border-right: 1.5px solid color-mix(in srgb, var(--dsw-alias-label-tertiary) 55%, transparent);
+  border-top-right-radius: 3px;
+  opacity: 0;
+  content: '';
+  transition: opacity 120ms ease;
+}
+
+.menu:hover .resizeTopRight::after,
+.menu[data-resizing='true'] .resizeTopRight::after {
+  opacity: 0.9;
 }
 
 .pickerBody {
@@ -167,8 +244,21 @@
 
 /* Both columns share the space left above the footer. */
 .menu[data-picker-layout='sidebar'] {
-  width: min(clamp(300px, calc(240px + 10vw), 368px), calc(100vw - 16px));
-  height: min(312px, calc(100dvh - 16px));
+  width: min(clamp(376px, calc(304px + 8vw), 440px), calc(100vw - 16px));
+  min-height: min(340px, calc(100dvh - 24px));
+  max-height: min(560px, calc(100dvh - 24px), var(--picker-height-cap, 560px));
+}
+.menu[data-picker-style='compact'] {
+  width: min(clamp(316px, 28vw, 372px), calc(100vw - 16px));
+  max-height: min(580px, calc(100dvh - 24px), var(--picker-height-cap, 580px));
+}
+.menu[data-picker-layout='sidebar'][data-picker-style='compact'] {
+  width: min(clamp(364px, calc(292px + 8vw), 424px), calc(100vw - 16px));
+  min-height: min(340px, calc(100dvh - 24px));
+  max-height: min(580px, calc(100dvh - 24px), var(--picker-height-cap, 580px));
+}
+.menu[data-custom-size='true'] .list {
+  max-height: none;
 }
 .menu[data-picker-layout='sidebar'] .pickerBody { flex-direction: row; }
 .menu[data-picker-layout='sidebar'] .harnessPane {
@@ -260,26 +350,342 @@
   overflow-wrap: anywhere;
 }
 
+/* Minimal borderless search header with a subtle bottom hairline that
+   accentuates only when actively filtering, keeping the idle card quiet. */
+.searchBar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  margin: 0 4px 5px;
+  padding: 0 2px 3px;
+  border: none;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 0;
+  background: transparent;
+  transition: border-color 140ms ease;
+}
+
+.searchBar:hover {
+  border-bottom-color: var(--dsw-alias-border-l2);
+}
+
+.searchBar[data-active='true'] {
+  border-bottom-color: var(--dsw-alias-state-business-primary);
+}
+
+.searchIcon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.72;
+  transition: opacity 140ms ease, color 140ms ease;
+}
+
+.searchBar:focus-within .searchIcon,
+.searchBar[data-active='true'] .searchIcon {
+  opacity: 1;
+}
+
+.searchIcon svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.searchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.searchInput::placeholder {
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.78;
+}
+
+.searchClear {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+
+.searchClear:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.searchClearIcon {
+  display: inline-flex;
+  width: 12px;
+  height: 12px;
+}
+
+.searchClearIcon svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
 /* The scrolling body of the card: one row per model the Harness advertises. */
+.listViewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
 .list {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
   min-height: 0;
+  padding-inline-end: 2px;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
 
-.menu[data-picker-layout='stacked'] .list { max-height: 264px; }
-
-.menu[data-picker-layout] :is(.harnessPane, .list) {
-  scrollbar-width: none;
+.list[data-scrollable='true'] {
+  padding-inline-end: 8px;
 }
 
-.menu[data-picker-layout] :is(.harnessPane, .list)::-webkit-scrollbar {
-  display: none;
+.list[data-fade-top='true'][data-fade-bottom='true'] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 18px), transparent 100%);
+}
+
+.list[data-fade-top='true']:not([data-fade-bottom='true']) {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 100%);
+}
+
+.list[data-fade-bottom='true']:not([data-fade-top='true']) {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+
+.menu[data-picker-layout='stacked'][data-picker-style='standard']:not([data-custom-size='true']) .list { max-height: 420px; }
+
+.menu[data-picker-layout] .harnessPane {
+  scrollbar-width: none !important;
+}
+
+.menu[data-picker-layout] .harnessPane::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+/* Native scrollbars on macOS Electron overlay mode, Windows classic scrollbars,
+   or third-party theme skins (such as dsh-style-plus) can auto-hide or take
+   layout width; hide the native bar on the model list and render a trackless
+   macOS/Linear-inspired overlay pill with a generous 10px hit target that
+   expands smoothly on hover or drag. */
+.menu[role='dialog'] .pickerBody .modelPane .list {
+  scrollbar-width: none !important;
+}
+
+.menu[role='dialog'] .pickerBody .modelPane .list::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+.scrollbarTrack {
+  position: absolute;
+  top: 4px;
+  right: -2px;
+  bottom: 4px;
+  z-index: 4;
+  width: 10px;
+  border-radius: 999px;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  touch-action: none;
+  transition: opacity 150ms ease, background-color 150ms ease;
+}
+
+.scrollbarTrack[data-visible='true'] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.scrollbarTrack:hover,
+.scrollbarTrack[data-dragging='true'] {
+  background: var(--picker-scrollbar-track-hover);
+}
+
+.scrollbarThumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  min-height: 24px;
+  touch-action: none;
+  cursor: grab;
+}
+
+.scrollbarThumb::after {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  bottom: 0;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--picker-scrollbar-thumb);
+  content: '';
+  transition: width 140ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 140ms ease;
+}
+
+.scrollbarTrack[data-scrolling='true'] .scrollbarThumb::after {
+  width: 4px;
+  background: var(--picker-scrollbar-thumb-scrolling);
+}
+
+.scrollbarTrack:hover .scrollbarThumb::after {
+  width: 5.5px;
+  background: var(--picker-scrollbar-thumb-hover);
+}
+
+.scrollbarTrack[data-dragging='true'] .scrollbarThumb {
+  cursor: grabbing;
+}
+
+.scrollbarTrack[data-dragging='true'] .scrollbarThumb::after {
+  width: 5.5px;
+  background: var(--picker-scrollbar-thumb-active);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrollbarTrack,
+  .scrollbarThumb::after {
+    transition: none;
+  }
+}
+
+/* Provider grouping headers (active whenever a Harness spans multiple providers). */
+.providerGroup {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.providerGroup + .providerGroup {
+  margin-top: 4px;
+}
+
+.providerHeader {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--dsw-specific-menu) 94%, var(--dsw-alias-bg-module-platform));
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.providerHeader:hover {
+  background: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover) 85%, var(--dsw-specific-menu));
+  color: var(--dsw-alias-label-secondary);
+}
+
+.providerHeader:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--dsw-alias-border-l3);
+}
+
+.providerHeader[data-has-active='true'] {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.providerChevron {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 11px;
+  height: 11px;
+  transition: transform 130ms ease;
+}
+
+.providerChevron svg {
+  width: 11px;
+  height: 11px;
+  display: block;
+}
+
+.providerGroup[data-collapsed='true'] .providerChevron {
+  transform: rotate(-90deg);
+}
+
+.providerName {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.providerActiveDot {
+  flex: 0 0 auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.providerCount {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-border-l1) 70%, transparent);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.providerRows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .status {
@@ -302,6 +708,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .searchBar,
+  .providerHeader,
+  .providerChevron,
   .modelRow { transition: none; }
 }
 
@@ -323,6 +732,129 @@
 .menu[data-picker-layout='sidebar'] .track {
   flex-shrink: 1;
   min-width: 0;
+}
+
+/* Compact list style: single-line model rows showing only the current effort
+   label at rest; hovering or focusing a row expands the full effort slider
+   leftward (truncating model text cleanly if the row is narrow). */
+.menu[data-picker-style='compact'] .list,
+.menu[data-picker-style='compact'] .providerRows {
+  gap: 1px;
+}
+
+.menu[data-picker-style='compact'] .modelRow {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 2px 5px 2px 4px;
+  border-radius: 9px;
+}
+
+.menu[data-picker-style='compact'] .modelButton {
+  order: 1;
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 6px;
+  padding: 4px 2px 4px 4px;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.menu[data-picker-style='compact'] .modelMark {
+  width: 16px;
+  height: 16px;
+}
+
+.menu[data-picker-style='compact'] .modelMark svg {
+  width: 16px;
+  height: 16px;
+}
+
+.menu[data-picker-style='compact'] .modelCopy {
+  flex: 1 1 auto;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.menu[data-picker-style='compact'] .modelName {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.menu[data-picker-style='compact'] .modelMeta {
+  flex: 0 1 auto;
+  max-width: 42%;
+  font-size: 10.5px;
+  line-height: 14px;
+}
+
+.menu[data-picker-style='compact'] .modelFoot {
+  order: 2;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 5px;
+  padding: 0;
+}
+
+.menu[data-picker-style='compact'] .favoriteHarness {
+  height: 18px;
+  padding: 0 5px 0 4px;
+  font-size: 10.5px;
+}
+
+.menu[data-picker-style='compact'] .slider {
+  gap: 5px;
+  height: 20px;
+}
+
+.menu[data-picker-style='compact'] .slider .effortName {
+  width: auto;
+  min-width: 0;
+  max-width: 52px;
+  font-size: 11px;
+}
+
+.menu[data-picker-style='compact'] .slider .track {
+  display: none;
+  width: 60px;
+  height: 20px;
+}
+
+.menu[data-picker-style='compact'] .modelRow:hover .slider .track,
+.menu[data-picker-style='compact'] .modelRow:focus-within .slider .track,
+.menu[data-picker-style='compact'] .slider[data-dragging='true'] .track {
+  display: inline-flex;
+}
+
+.menu[data-picker-style='compact'] .favoriteBtn {
+  position: static;
+  order: 3;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  overflow: hidden;
+}
+
+.menu[data-picker-style='compact'] .modelRow[data-in-favorites='true'] .favoriteBtn[data-favorited='true'] {
+  width: 0;
+}
+
+.menu[data-picker-style='compact'] .modelRow[data-in-favorites='true']:hover .favoriteBtn[data-favorited='true'],
+.menu[data-picker-style='compact'] .modelRow[data-in-favorites='true']:focus-within .favoriteBtn[data-favorited='true'] {
+  width: 20px;
+}
+
+.menu[data-picker-style='compact'] .providerGroup + .providerGroup {
+  margin-top: 3px;
+}
+
+.menu[data-picker-style='compact'] .providerHeader {
+  padding: 3px 6px;
 }
 
 .modelRow:hover {

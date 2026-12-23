@@ -1109,8 +1109,11 @@ describe('Harness settings interactions', () => {
     } as HarnessSelectorProps
     await act(async () => { root.render(createElement(HarnessSelector, props)) })
     await click(find<HTMLButtonElement>(`[aria-label="${zh['trigger.aria']}"]`))
+    const groups = [...document.body.querySelectorAll<HTMLElement>('[data-provider-group]')]
+    expect(groups.map(group => group.dataset.providerGroup)).toEqual(['deepseek', 'sub2api'])
+    expect(groups.map(group => group.querySelector('button[aria-expanded]')?.textContent)).toEqual(['DeepSeek1', 'sub2api1'])
     const rows = [...document.body.querySelectorAll<HTMLButtonElement>(`button[data-model-id="${duplicate.id}"]`)]
-    expect(rows.map(row => row.lastElementChild?.textContent)).toEqual([duplicate.name + 'DeepSeek', duplicate.name + 'sub2api'])
+    expect(rows.map(row => row.closest<HTMLElement>('[data-provider-group]')?.dataset.providerGroup)).toEqual(['deepseek', 'sub2api'])
     expect(rows.map(row => row.parentElement?.dataset.active)).toEqual(['true', 'false'])
     await click(rows[1]!)
     expect(select).toHaveBeenCalledExactlyOnceWith({ provider: 'sub2api', model: duplicate.id })
