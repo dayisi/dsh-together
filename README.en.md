@@ -51,7 +51,7 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
         <ul>
           <li><strong>Layered Frame &amp; Global Glass Materials</strong>: Switch between <strong>Layered</strong> and <strong>Classic</strong> frames and apply <strong>Solid</strong>, <strong>Frosted glass</strong>, or <strong>Liquid glass</strong> materials with crisper user-bubble contrast in both light and dark modes.</li>
           <li><strong>Together Constellation Sync</strong>: Automatically activates the Together Prism palette, orbital constellation canvas, and active-engine ambient glow whenever Together is enabled.</li>
-          <li><strong>Bento Start Page, Rail Reminders &amp; Mascots</strong>: Modular start-page widgets display 30-day token heatmaps and recent threads; left-rail reminders filter out internal subagent noise; interactive <strong>Little Dove</strong> and <strong>Deepy</strong> companions perch on the composer, with full inline settings inside Extensions.</li>
+          <li><strong>Bento Start Page &amp; Rail Reminders</strong>: Modular start-page widgets display 30-day token heatmaps, cross-engine usage, and recent threads; left-rail reminders filter out internal subagent noise, with full inline settings inside Extensions.</li>
         </ul>
       </details>
       <hr />
@@ -92,8 +92,8 @@ Unite **DeepSeek Harness, Codex, Claude Code, ZCode, GitHub Copilot, OpenCode, A
       </details>
     </td>
     <td width="36%" valign="top" align="center">
-      <img src="assets/news-style-plus.png" alt="Style Plus live interface: Layered layout, Liquid glass material, Together orbital constellation canvas, Bento start-page dashboard, and Little Dove mascot" width="100%" />
-      <p align="center"><sub><strong>Style Plus Live Interface</strong><br />Layered frame + Liquid glass + Together constellations &amp; Little Dove</sub></p>
+      <img src="assets/news-style-plus.png" alt="Style Plus live interface: Layered layout, Liquid glass material, Together orbital constellation canvas, and Bento start-page dashboard" width="100%" />
+      <p align="center"><sub><strong>Style Plus Live Interface</strong><br />Layered frame + Liquid glass + Together constellations &amp; Bento home</sub></p>
       <br />
       <img src="assets/news-intelligent-ui-en.png" alt="Intelligent UI budget example: ¥10,000 per month, 40% fixed costs, 35% savings and ¥2,500 left to spend" width="100%" />
       <p align="center"><sub><strong>Intelligent UI · Budget</strong><br />Move the slider in the extension preview to see how savings affect spending.</sub></p>
@@ -275,13 +275,13 @@ Open **Settings → Agent Engine → Extensions** to explore Together’s curate
 
 ### 1. Style Plus · [`@harness-together/style-plus`](https://www.npmjs.com/package/@harness-together/style-plus)
 
-A full visual-architecture and desktop-ergonomics suite built for DeepSeek Harness and Together: **Layered / Classic** window frames, **Solid / Frosted glass / Liquid glass** global materials, 7 curated palettes (including the **Together constellation suite** with active-engine ambient refraction), a modular **Bento start-page dashboard** (token heatmaps, cross-engine usage roll-ups, and recent threads), **left-rail event reminders** (surfacing completed chats and pending prompts while filtering out internal subagents), and interactive composer companions (**Little Dove** and **Deepy**).
+A full visual-architecture and desktop-ergonomics suite built for DeepSeek Harness and Together: **Layered / Classic** window frames, **Solid / Frosted glass / Liquid glass** global materials, 7 curated palettes (including the **Together constellation suite** with active-engine ambient refraction), a modular **Bento start-page dashboard** (token heatmaps, cross-engine usage roll-ups, and recent threads), and **left-rail event reminders** (surfacing completed chats and pending prompts while filtering out internal subagents).
 
 <table>
   <tr>
     <td width="34%" valign="top">
-      <img src="assets/news-style-plus.png" alt="Style Plus light mode: Layered frame, Bento start-page dashboard, Together constellation backdrop, and Little Dove mascot" width="100%" />
-      <p align="center"><strong>Light Mode · Bento Home &amp; Orbits</strong><br /><sub>Token heatmaps, Together telemetry card, and Little Dove mascot.</sub></p>
+      <img src="assets/news-style-plus.png" alt="Style Plus light mode: Layered frame, Bento start-page dashboard, and Together constellation backdrop" width="100%" />
+      <p align="center"><strong>Light Mode · Bento Home &amp; Orbits</strong><br /><sub>Token heatmaps, Together telemetry card, and orbital constellation canvas.</sub></p>
     </td>
     <td width="34%" valign="top">
       <img src="assets/ext-style-plus-dark.png" alt="Style Plus dark mode: Liquid glass conversation stage, high-contrast user bubble, and multi-engine picker" width="100%" />

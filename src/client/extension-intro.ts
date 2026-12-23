@@ -236,8 +236,8 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
     },
     'dsh-style-plus': {
       tagline: '为 DSH 与 Together 打造的全局材质、精选色卡、星轨动态画布与模块化起始页',
-      summary: '全方位升级 DeepSeek Harness 界面美学与桌面操作体验：提供**悬浮层级 / 经典平铺**双窗口架构、**经典实底 / 磨砂玻璃 / 液态玻璃**三种全局材质、7 套精选色卡（含 **Together 专属星轨主题**）、Bento 模块化起始页看板、左下角事件提醒器以及输入框互动伙伴（小鸽子 / 小鲸鱼 Deepy）。',
-      badges: ['磨砂 / 液态玻璃材质', 'Together 星轨联动', 'Bento 模块化起始页', '事件提醒与桌面伙伴'],
+      summary: '全方位升级 DeepSeek Harness 界面美学与桌面操作体验：提供**悬浮层级 / 经典平铺**双窗口架构、**经典实底 / 磨砂玻璃 / 液态玻璃**三种全局材质、7 套精选色卡（含 **Together 专属星轨主题**）、Bento 模块化起始页看板以及左下角事件提醒器。',
+      badges: ['磨砂 / 液态玻璃材质', 'Together 星轨联动', 'Bento 模块化起始页', '事件提醒与全文检索'],
       blocks: [
         { kind: 'heading', text: '核心特性' },
         {
@@ -256,8 +256,8 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
               description: '起始页集成 30 天 Token 热力图、本币/美元费用折算、多引擎模型占比与近期对话卡片；增强搜索面板支持中文句内聊天正文检索。',
             },
             {
-              title: '左侧轨事件提醒器与桌面互动伙伴',
-              description: '左下角铃铛徽标集中汇总后台未读完成对话与待确认交互（自动过滤内部子代理噪音），并向第三方插件开放提醒 API；输入框伙伴随思考、工具执行与音乐歌词实时互动。',
+              title: '左侧轨事件提醒器与插件通知联动',
+              description: '左下角铃铛徽标集中汇总后台未读完成对话与待确认交互（自动过滤内部子代理噪音），并向第三方插件开放统一提醒 API。',
             },
           ],
         },
@@ -266,7 +266,7 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
           kind: 'table',
           headers: ['设置页签', '可定制内容'],
           rows: [
-            ['`主题 (Theme)`', '界面架构布局（悬浮层级 / 经典平铺）、7 套精选色卡与自定义四色、全局材质（实底 / 磨砂 / 液态）、动态背景与桌面伙伴。'],
+            ['`主题 (Theme)`', '界面架构布局（悬浮层级 / 经典平铺）、7 套精选色卡与自定义四色、全局材质（实底 / 磨砂 / 液态）与动态背景范围。'],
             ['`起始页 (Home)`', 'Bento 看板模板、用量热力图币种与自定义单价、近期工作快捷 `@` 引用。'],
             ['`侧栏与主窗口`', '四种侧栏顶栏布局、右侧栏记忆宽度、最近会话保活、过程组单列折叠卡片与顶部标签条自动显隐。'],
             ['`动效与通用`', '等待行极光流彩、平滑滚动跟随、工作区状态点与隐藏、复制完整 Markdown 对话及窗口位置记忆。'],
@@ -493,8 +493,8 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
     },
     'dsh-style-plus': {
       tagline: 'Frosted & liquid glass materials, curated palettes, dynamic Together constellations, and modular Bento home',
-      summary: 'Refines the visual architecture and desktop ergonomics of DeepSeek Harness: **Layered / Classic** window frames, **Solid / Frosted glass / Liquid glass** global materials, 7 curated colour cards (including the **Together constellation suite**), a modular Bento start-page dashboard, left-rail event reminders, and interactive composer mascots (**Little Dove** & **Deepy**).',
-      badges: ['Frosted & Liquid Glass', 'Together Constellation Sync', 'Bento Start Dashboard', 'Rail Reminders & Mascots'],
+      summary: 'Refines the visual architecture and desktop ergonomics of DeepSeek Harness: **Layered / Classic** window frames, **Solid / Frosted glass / Liquid glass** global materials, 7 curated colour cards (including the **Together constellation suite**), a modular Bento start-page dashboard, and left-rail event reminders.',
+      badges: ['Frosted & Liquid Glass', 'Together Constellation Sync', 'Bento Start Dashboard', 'Rail Reminders & Search'],
       blocks: [
         { kind: 'heading', text: 'Key capabilities' },
         {
@@ -513,8 +513,8 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
               description: 'Start page cards surface 30-day token heatmaps, CNY/USD cost estimates, cross-harness model shares, and one-click `@` session references, alongside substring message-content search.',
             },
             {
-              title: 'Left-rail reminders & live companions',
-              description: 'A compact bell badge above the account icon aggregates unread completed chats and pending interactions (filtering out internal subagents), paired with reactive composer mascots.',
+              title: 'Left-rail reminders & notification API',
+              description: 'A compact bell badge above the account icon aggregates unread completed chats and pending interactions (filtering out internal subagents) and exposes a unified reminder API.',
             },
           ],
         },
@@ -523,7 +523,7 @@ const DOCS: Record<IntroLocale, Record<Extension, Omit<ExtensionIntroDoc, 'name'
           kind: 'table',
           headers: ['Tab', 'What you can customize'],
           rows: [
-            ['`Theme`', 'Window layout (Layered / Classic), 7 colour cards + custom 4-seed palette, global material (Solid / Frosted / Liquid), dynamic scenes, and mascot choice.'],
+            ['`Theme`', 'Window layout (Layered / Classic), 7 colour cards + custom 4-seed palette, global material (Solid / Frosted / Liquid), and dynamic backdrop scope.'],
             ['`Home`', 'Bento dashboard templates, billing currency & custom rate rows, and recent-work quick references.'],
             ['`Sidebar & Window`', '4 sidebar header layouts, remembered right-sidebar width, recent-session retention, single-column process folding, and auto-hiding view tabs.'],
             ['`Motion & General`', 'Running-line aurora/relay animations, smooth scroll follow, workspace status dots, full-thread Markdown copy, and window bounds memory.'],

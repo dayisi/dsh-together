@@ -51,7 +51,7 @@
         <ul>
           <li><strong>悬浮层级与三档全局材质</strong>：支持<strong>悬浮层级 / 经典平铺</strong>双架构，一键切换<strong>经典实底 / 磨砂玻璃 / 液态玻璃</strong>，并增强浅色与深色模式下的用户消息气泡层次对比度。</li>
           <li><strong>Together 星轨专属联动</strong>：检测到 Together 时自动激活星辉配色、动态星轨画布与跨引擎环境色光晕联动。</li>
-          <li><strong>Bento 起始页、事件提醒与桌面伙伴</strong>：模块化起始页汇聚 30 天 Token 热力图与近期工作；左下角事件提醒器自动过滤内部子代理噪音；输入框上方可选<strong>小鸽子</strong>或 <strong>Deepy</strong> 实时互动，并支持在扩展页内原位调整全部设置。</li>
+          <li><strong>Bento 起始页与左下角事件提醒</strong>：模块化起始页汇聚 30 天 Token 热力图、多引擎用量与近期工作；左下角事件提醒器自动过滤内部子代理噪音，并支持在扩展页内原位调整全部设置。</li>
         </ul>
       </details>
       <hr />
@@ -92,8 +92,8 @@
       </details>
     </td>
     <td width="36%" valign="top" align="center">
-      <img src="assets/news-style-plus.png" alt="外观风格（Style Plus）实机界面：悬浮层级架构、液态玻璃材质、Together 星轨动态画布、Bento 起始页看板与小鸽子互动伙伴" width="100%" />
-      <p align="center"><sub><strong>「外观风格」实机界面预览</strong><br />悬浮层级 + 液态玻璃 + Together 星轨画布与小鸽子伙伴</sub></p>
+      <img src="assets/news-style-plus.png" alt="外观风格（Style Plus）实机界面：悬浮层级架构、液态玻璃材质、Together 星轨动态画布与 Bento 起始页看板" width="100%" />
+      <p align="center"><sub><strong>「外观风格」实机界面预览</strong><br />悬浮层级 + 液态玻璃 + Together 星轨画布与 Bento 看板</sub></p>
       <br />
       <img src="assets/news-intelligent-ui-zh.png" alt="智能界面预算分配示例：月预算 1 万元，固定开支 40%，储蓄 35%，可自由支配 2500 元" width="100%" />
       <p align="center"><sub><strong>智能界面 · 预算分配</strong><br />在扩展示例中拖动滑块，查看可支配金额如何变化</sub></p>
@@ -275,13 +275,13 @@ dsh plugin --profile web add dsh-harness-together
 
 ### 1. 外观风格（Style Plus） · [`@harness-together/style-plus`](https://www.npmjs.com/package/@harness-together/style-plus)
 
-为 DeepSeek Harness 与 Together 打造的全局视觉架构与桌面效率套件：支持**悬浮层级 / 经典平铺**双布局、**经典实底 / 磨砂玻璃 / 液态玻璃**三档全局材质、7 套精选色卡（含 **Together 星轨联动套装**，环境色光晕随当前活跃引擎自动流转）、**Bento 模块化起始页看板**（Token 热力图、多引擎用量统计与近期会话）、**左下角事件提醒器**（汇总后台完成与待处理提醒，自动过滤内部子代理会话）以及栖息在输入框上方的桌面伙伴（**小鸽子**与 **Deepy**）。
+为 DeepSeek Harness 与 Together 打造的全局视觉架构与桌面效率套件：支持**悬浮层级 / 经典平铺**双布局、**经典实底 / 磨砂玻璃 / 液态玻璃**三档全局材质、7 套精选色卡（含 **Together 星轨联动套装**，环境色光晕随当前活跃引擎自动流转）、**Bento 模块化起始页看板**（Token 热力图、多引擎用量统计与近期会话）以及**左下角事件提醒器**（汇总后台完成与待处理提醒，自动过滤内部子代理会话）。
 
 <table>
   <tr>
     <td width="34%" valign="top">
-      <img src="assets/news-style-plus.png" alt="外观风格浅色实机预览：悬浮层级、Bento 起始页看板、Together 星轨画布与小鸽子伙伴" width="100%" />
-      <p align="center"><strong>浅色模式 · Bento 看板与星轨联动</strong><br /><sub>模块化用量热力图、Together 联动卡片与小鸽子桌面伙伴。</sub></p>
+      <img src="assets/news-style-plus.png" alt="外观风格浅色实机预览：悬浮层级、Bento 起始页看板与 Together 星轨画布" width="100%" />
+      <p align="center"><strong>浅色模式 · Bento 看板与星轨联动</strong><br /><sub>模块化用量热力图、Together 联动卡片与全局星轨画布。</sub></p>
     </td>
     <td width="34%" valign="top">
       <img src="assets/ext-style-plus-dark.png" alt="外观风格深色实机预览：液态玻璃对话区、高对比度消息气泡与多引擎选择器" width="100%" />

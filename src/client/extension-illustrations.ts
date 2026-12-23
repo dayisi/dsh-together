@@ -466,10 +466,10 @@ export function extensionIllustrations(name: Extension, locale: IntroLocale): re
         },
         {
           id: 'dashboard',
-          label: isZh ? '模块化起始页与桌面伙伴' : 'Modular Home & Mascots',
+          label: isZh ? '模块化起始页看板' : 'Modular Bento Home',
           caption: isZh
-            ? 'Bento 起始页看板汇聚用量热力图、费用统计、模型雷达与近期工作，输入框上沿可选小鸽子或小鲸鱼 Deepy 实时互动。'
-            : 'Bento start-page widgets display usage heatmaps, cost roll-ups, model radar, and recent threads, with interactive Little Dove or Deepy companions on the composer.',
+            ? 'Bento 起始页看板汇聚用量热力图、费用统计、多引擎模型占比与近期工作，支持一键 `@` 引用历史会话。'
+            : 'Bento start-page widgets display usage heatmaps, cost roll-ups, cross-engine model shares, and recent threads with one-click `@` references.',
           svg: stylePlusDashboardSvg(locale),
         },
       ]
@@ -555,11 +555,11 @@ function stylePlusMaterialSvg(locale: IntroLocale): string {
 
 function stylePlusDashboardSvg(locale: IntroLocale): string {
   const isZh = locale === 'zh'
-  const title = isZh ? 'Bento 起始页看板 · 用量热力图、近期会话与桌面伙伴' : 'Bento Start Dashboard · Usage Heatmap, Recent Work & Mascots'
+  const title = isZh ? 'Bento 起始页看板 · 用量热力图、模型占比与近期会话' : 'Bento Start Dashboard · Usage Heatmap, Model Share & Recent Work'
   const card1 = isZh ? '30 天 Token 热力与费用' : '30-Day Token Heatmap & Cost'
   const card2 = isZh ? '多引擎模型用量占比' : 'Cross-Harness Model Share'
   const card3 = isZh ? '近期工作与一键引用' : 'Recent Work & @ Reference'
-  const lyric = isZh ? '♫ 桌面伙伴实时响应工作与音乐律动' : '♫ Live mascot reacts to turns & lyrics'
+  const composerHint = isZh ? '发消息或创建任务，/ 调用指令，@ 引用文件或历史对话' : 'Send a message, / for commands, @ to reference files or sessions'
 
   return `<svg viewBox="0 0 640 260" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${title}">
   <rect x="4" y="4" width="632" height="252" rx="16" fill="${SURFACE_OUTER}" stroke="${BORDER_2}" stroke-width="1.2"/>
@@ -606,10 +606,7 @@ function stylePlusDashboardSvg(locale: IntroLocale): string {
   <rect x="462" y="127" width="96" height="6" rx="3" fill="${TEXT_2}" opacity="0.6"/>
 
   <rect x="116" y="190" width="408" height="46" rx="14" fill="${SURFACE_CARD}" stroke="#6366F1" stroke-width="1.2"/>
-  <text x="136" y="217" fill="${TEXT_2}" font-size="10.5" font-family="system-ui, sans-serif">${lyric}</text>
-  <circle cx="486" cy="184" r="14" fill="#6366F1"/>
-  <circle cx="481" cy="182" r="2" fill="#FFFFFF"/>
-  <circle cx="491" cy="182" r="2" fill="#FFFFFF"/>
-  <path d="M482 188q4 3 8 0" stroke="#FFFFFF" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+  <text x="136" y="217" fill="${TEXT_3}" font-size="10.5" font-family="system-ui, sans-serif">${composerHint}</text>
+  <circle cx="502" cy="213" r="11" fill="#6366F1"/>
 </svg>`
 }
