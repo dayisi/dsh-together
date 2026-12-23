@@ -69,7 +69,7 @@ import { executeSharedJobTool } from './job-tools.ts'
 import { attachmentPathNote, saveTurnImages } from './image-files.ts'
 import { lookupDshSkill, managedSkillMarkdown, materializeDshSkill, readDshSkill } from './skill-access.ts'
 import { boundSummary, summarizeHandoffPrompt } from './summarize.ts'
-import { NativeHandoffCompaction } from './native-handoff.ts'
+import { NativeHandoffCompaction, nativeHandoffInject } from './native-handoff.ts'
 import { assertDshToolAdmission, dshToolCatalog, executeDshTool, isAgentTeamEnabled, resolveDshToolAdmission, StepAdmission, syncAgentTeamMode } from './shared-tool-catalog.ts'
 import { SharedToolLease, publishTurnManifest, runAdmittedTurn, sharedPlanExitNote, type NativeToolSelection } from './shared-tool-turn.ts'
 import { recordOpenFile } from './shared-tools.ts'
@@ -797,7 +797,7 @@ export class FederatedHarnessRuntime extends Service {
       this.liveAgents = agents
       scope.effect(() => () => { if (this.liveAgents === agents) this.liveAgents = undefined })
     })
-    ctx.isolate('compaction').inject([...NativeHandoffCompaction.inject], (scope) => {
+    ctx.isolate('compaction').inject(nativeHandoffInject(), (scope) => {
       const engine = new NativeHandoffCompaction(scope)
       this.nativeCompaction = engine
       scope.effect(() => () => {
@@ -805,7 +805,7 @@ export class FederatedHarnessRuntime extends Service {
       })
     })
     // Manual checkpoints require the SessionStore on the engine's own context.
-    ctx.isolate('compaction').inject([...NativeHandoffCompaction.inject], scope => {
+    ctx.isolate('compaction').inject(nativeHandoffInject({ manual: true }), scope => {
       const engine = new NativeHandoffCompaction(scope)
       this.manualCompaction = engine
       scope.effect(() => () => {
@@ -2752,7 +2752,9 @@ export class FederatedHarnessRuntime extends Service {
     try {
       const cwd = payload.agent.session.header.cwd
       if (cwd === undefined) throw new Error('native handoff: the Session has no workspace')
-      if (this.nativeCompaction === undefined) throw new Error('native handoff: the tokenMeter service is required')
+      if (this.nativeCompaction === undefined) {
+        throw new Error(`native handoff: required services unavailable (${nativeHandoffInject().join(', ')})`)
+      }
       const source = state.lastRunHarness
       const position = source === undefined ? undefined : state.bindings[source]?.projectedEvents
       if (source !== undefined && position !== undefined && Number(payload.agent.session.seq) < position) {

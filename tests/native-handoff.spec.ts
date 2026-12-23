@@ -14,6 +14,7 @@ import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import type { HarnessProvider, HarnessTurnRequest } from '../src/contracts.ts'
 import { DEFAULT_HANDOFF_LIMITS, type HandoffEnvelope, type HandoffMode } from '../src/handoff-v2.ts'
 import { DshTurnProjector } from '../src/projector.ts'
+import { nativeHandoffInject } from '../src/native-handoff.ts'
 import { FederatedHarnessRuntime } from '../src/runtime.ts'
 import { resolveHandoffDirectory } from '../src/state.ts'
 import { summarizeHandoffPrompt } from '../src/summarize.ts'
@@ -531,5 +532,16 @@ describe('external-to-DSH handoff', () => {
       kind: 'error', error: { code: 'COMPACTION_REJECTED', message: 'summary is not smaller' },
     } })
     reopen(f.session)
+  })
+
+  it('derives host compaction inject lists for older, rc.4, and object-form hosts', () => {
+    expect(nativeHandoffInject({}, ['llm', 'tokenMeter', 'sessions'])).toEqual(['tokenMeter'])
+    expect(nativeHandoffInject({ manual: true }, ['llm', 'tokenMeter', 'sessions'])).toEqual(['tokenMeter', 'sessions'])
+    expect(nativeHandoffInject({}, ['llm', 'tokenMeter', 'sessions', 'sessionProjections'])).toEqual(['tokenMeter', 'sessionProjections'])
+    expect(nativeHandoffInject({ manual: true }, ['llm', 'tokenMeter', 'sessions', 'sessionProjections'])).toEqual(['tokenMeter', 'sessions', 'sessionProjections'])
+    expect(nativeHandoffInject({}, { required: ['llm', 'tokenMeter', 'sessions', 'sessionProjections'], optional: ['toolResultPruner'] }))
+      .toEqual(['tokenMeter', 'sessionProjections'])
+    expect(nativeHandoffInject({}, undefined)).toEqual(['tokenMeter'])
+    expect(nativeHandoffInject({ manual: true }, undefined)).toEqual(['tokenMeter', 'sessions'])
   })
 })

@@ -16,10 +16,53 @@ import type { HandoffEnvelope } from './handoff-v2.ts'
 
 type PrepareEnvelope = () => Promise<HandoffEnvelope>
 
+/**
+ * Extract required service names from a Cordis `inject` declaration (array or
+ * object form) so older and newer host `BasicCompactionEngine` versions resolve
+ * safely.
+ */
+export function resolveHostInject(declared: unknown): readonly string[] {
+  if (Array.isArray(declared)) {
+    return declared.filter((name): name is string => typeof name === 'string')
+  }
+  if (declared !== null && typeof declared === 'object') {
+    const record = declared as Record<string, unknown>
+    if (Array.isArray(record.required)) {
+      return record.required.filter((name): name is string => typeof name === 'string')
+    }
+    return Object.entries(record)
+      .filter(([, value]) => value === true || (typeof value === 'object' && value !== null && (value as { required?: unknown }).required === true))
+      .map(([name]) => name)
+  }
+  return []
+}
+
+/**
+ * Compute the Cordis service list required to construct `NativeHandoffCompaction`
+ * on the running host. Tracks additional host services declared by
+ * `BasicCompactionEngine` (such as `sessionProjections` in DSH 0.3.0-rc.4+)
+ * while keeping `llm` optional (because `summarize()` is overridden) and
+ * `sessions` required only for manual checkpoints (`compactNow()`), preserving
+ * compatibility with older and minimal hosts.
+ */
+export function nativeHandoffInject(
+  options: { readonly manual?: boolean } = {},
+  hostInject: unknown = BasicCompactionEngine.inject,
+): string[] {
+  const services = new Set<string>(['tokenMeter'])
+  for (const name of resolveHostInject(hostInject)) {
+    if (name === 'llm') continue
+    if (name === 'sessions' && options.manual !== true) continue
+    services.add(name)
+  }
+  if (options.manual === true) services.add('sessions')
+  return [...services]
+}
+
 /** Official transaction with the configured federated handoff as its summary. */
 export class NativeHandoffCompaction extends BasicCompactionEngine {
   // Follow the host's engine: the service list differs between DSH versions.
-  static override inject = [...BasicCompactionEngine.inject]
+  static override inject = nativeHandoffInject({ manual: true })
 
   private readonly pending = new WeakMap<Agent, {
     readonly prepare: PrepareEnvelope

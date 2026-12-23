@@ -347,13 +347,17 @@ describe('Codex orchestrator children (rollout replay)', () => {
     })
     // Codex appends: the half-written line completes and the rest follows.
     await writeFile(file, `${lines.slice(0, 6).join('\n')}\n${lines.slice(6).join('\n')}\n`, 'utf8')
-    await waitFor(() => child.snapshotEvents().some(event => event.type === 'assistant/message'), 10_000)
+    await waitFor(() => child.snapshotEvents().filter(event => event.type === 'assistant/message').length >= 2, 10_000)
     sink.dispose()
     await waitFor(() => child.snapshotEvents().at(-1)?.type === 'step/end', 10_000)
-    expect(child.snapshotEvents().map(event => event.type)).toEqual([
+    const liveRows = child.snapshotEvents()
+    expect(liveRows.map(event => event.type)).toEqual([
       'turn/start', 'step/start', 'user/message', 'subagent/descriptor',
       'user/message', 'assistant/message', 'tool/call', 'tool/result', 'assistant/message', 'step/end',
     ])
+    const restore = catalog.createRestore(catalog.encodeCurrentHeader(child.header, 0), { recovery: 'strict', validation: 'current' })
+    for (const row of liveRows) restore.decodeRow(row)
+    expect(restore.finish().events).toHaveLength(liveRows.length)
   })
 
   it('closes a call whose rollout ends without a result and keeps the log valid', async () => {
