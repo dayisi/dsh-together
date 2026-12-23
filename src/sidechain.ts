@@ -78,6 +78,8 @@ interface ChildState {
   session?: Session
   callSeqs: Map<string, SessionSeq>
   resultIds: Set<string>
+  /** Native ids an assistant/message has already advertised as a tool-call block. */
+  advertisedIds: Set<string>
   seenAssistantBlocks: Set<string>
   /** Native tool name and arguments per call, for derived result metadata. */
   callNames: Map<string, string>
@@ -191,6 +193,7 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
       chain: Promise.resolve(),
       callSeqs: new Map(),
       resultIds: new Set(),
+      advertisedIds: new Set(),
       seenAssistantBlocks: new Set(),
       callNames: new Map(),
       toolArgs: new Map(),
@@ -263,9 +266,7 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
       this.writeAssistant(state, [{ type: 'text', text: final.output }])
     }
     if (this.options.harness === 'claude') {
-      for (const nativeId of state.callSeqs.keys()) {
-        if (!state.resultIds.has(nativeId)) this.writeToolResult(state, nativeId, 'Claude Code did not report a tool result.', true)
-      }
+      this.closeUnreportedCalls(state, 'Claude Code did not report a tool result.')
     }
     this.closeStep(state)
     if (this.options.harness === 'claude') {
@@ -342,6 +343,12 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
         error instanceof Error ? error.message : String(error),
       )
     }
+    if (state.session !== undefined && !state.failed && !state.closed) {
+      // Codex has no result item for a call the thread stopped recording (an
+      // interrupted or disconnected subagent). A step may not close with a
+      // started call outstanding, so report the missing result instead.
+      this.closeUnreportedCalls(state, 'Codex did not report a tool result.')
+    }
     this.closeStep(state)
   }
 
@@ -414,6 +421,9 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
     const content = blocks.map(block => block.type === 'tool-call'
       ? { ...block, id: ToolCallId(`federated-side:${block.id}`) }
       : block)
+    for (const block of content) {
+      if (block.type === 'tool-call') state.advertisedIds.add(String(block.id).replace(/^federated-side:/u, ''))
+    }
     // Remember a pure-text row so the settled answer is not written twice.
     if (content.length > 0 && content.every(block => block.type === 'text')) {
       state.lastText = content.map(block => block.type === 'text' ? block.text : '').join('\n\n')
@@ -435,6 +445,31 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
     }, { surfaceOp: 'append' })
   }
 
+  /**
+   * Advertise a tool call whose native transcript carried no assistant
+   * tool-call block (Codex rollout items are independent records). The v4
+   * session format only admits a tool/call that matches an advertised block
+   * in the same step, so the block and the call are written together here.
+   */
+  private writeToolAdvertisement(state: ChildState, nativeId: string, name: string, argsText: string): void {
+    const session = state.session
+    if (session === undefined) return
+    const content: ContentBlock[] = [{
+      type: 'tool-call', id: ToolCallId(`federated-side:${nativeId}`), name, arguments: argsText,
+    }]
+    state.frames += 1
+    state.advertisedIds.add(nativeId)
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        content,
+        source: { provider: 'federated/claude-sidechain', model: 'external-subagent' },
+      }),
+      stream: streamForContent(content, 'tool-calls'),
+    }, { surfaceOp: 'append' })
+  }
+
   private writeToolCall(state: ChildState, nativeId: string, name: string, argsText: string): void {
     const session = state.session
     if (session === undefined) return
@@ -444,6 +479,7 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
     if (mapped?.type === 'tool-started') name = mapped.name
     state.callNames.set(nativeId, name)
     state.toolArgs.set(nativeId, argsText)
+    if (!state.advertisedIds.has(nativeId)) this.writeToolAdvertisement(state, nativeId, name, argsText)
     const callId = ToolCallId(`federated-side:${nativeId}`)
     const call = session.append('tool/call', {
       turn: 1,
@@ -453,6 +489,13 @@ export class ExternalSubagentProjector implements HarnessSidechainSink {
       arguments: argsText,
     })
     state.callSeqs.set(nativeId, call.seq)
+  }
+
+  /** Balance every started call whose native transcript reported no result. */
+  private closeUnreportedCalls(state: ChildState, message: string): void {
+    for (const nativeId of state.callSeqs.keys()) {
+      if (!state.resultIds.has(nativeId)) this.writeToolResult(state, nativeId, message, true)
+    }
   }
 
   private writeToolResult(state: ChildState, nativeId: string, output: string, isError: boolean, detail?: HarnessToolCompletedEvent): void {
